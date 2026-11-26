@@ -219,7 +219,9 @@ def wording(signal):
     from .reading.prompts import scoped
 
     rule = stated_sentence(signal) if signal.get("type") in USER else None
-    text, about, project = rule or short_of(signal) or signal["lesson"].strip(), signal.get("about"), signal.get("project")
+    # An approval ("Right.", "Thanks.") has no lesson of its own: no wording.
+    lesson = str(signal.get("lesson") or "").strip()
+    text, about, project = rule or short_of(signal) or lesson, signal.get("about"), signal.get("project")
     if rule and about:
         text = scoped(text, about)
     if about and project and HERE.search(about):
@@ -244,6 +246,10 @@ def joined(signals):
     parts, own = [], False
     for s in sorted(signals, key=lambda s: s.get("revision") or 0, reverse=True):
         text, rule = wording(s)
+        if not text.strip():
+            # An approval folded in with the wish it answered: the others
+            # say the wish (live: KeyError 'lesson' ended a 52-minute read).
+            continue
         text = " ".join(text.split()) if rule else tidy(text)
         if not any(normal(text) == normal(part) or similar(text, part) for part in parts):
             parts.append(text if text[-1:] in ".!?。！？" else text + ".")

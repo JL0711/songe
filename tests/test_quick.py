@@ -1123,3 +1123,18 @@ async def test_examples_of_a_thinking_model_are_asked_without_its_reasoning(serv
     assert all(body["reasoning_effort"] == "none" for body in sent)
     switch = server in {"mlx", "llamacpp", "vllm"}
     assert all(("chat_template_kwargs" in body) == switch for body in sent)
+
+
+def test_an_approval_folded_with_a_wish_does_not_stop_the_quick_dream():
+    """Live (Windows, qwen3:4b, 140 replayed conversations): a user's approval
+    ("Right.", "Thanks.", "Right. In this repo always run tests with make
+    test…") has no lesson of its own. Folded in with the wish it answered,
+    joining the group's wordings raised KeyError: 'lesson', and 52 minutes
+    of reading ended as reading_failed with no note published."""
+    wish = {"id": "a", "type": "correction", "source": "user", "revision": 2,
+            "lesson": "Run tests with make test MODULE=<name>.",
+            "short": "Run tests with make test MODULE=<name>.", "text": "Use make test."}
+    approvals = [{"id": "b", "type": "approval", "source": "user", "revision": 3, "text": text}
+                 for text in ("Thanks.", "Right.")]
+    text, own, count = quick.joined([wish, *approvals])
+    assert text == "Run tests with make test MODULE=<name>." and count == 1
