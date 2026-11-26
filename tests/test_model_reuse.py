@@ -671,3 +671,51 @@ async def test_a_model_added_after_start_answers_to_its_songe_name(
     assert "songe/qwen3-1.7b" not in ids and "songe/not-downloaded" not in ids
     row = registry.find(store, "qwen3:1.7b")
     assert row["config"]["public_model"] == "songe/qwen3-1.7b"
+
+
+def test_init_model_takes_an_ollama_tag(tmp_path, monkeypatch):
+    """Live (Windows): `songe init --upstream ollama --model
+    deepseek-coder-v2:16b` read the tag as a folder in the current directory
+    and failed: [Errno 22] Invalid argument: 'C:\\Users\\...\\
+    deepseek-coder-v2:16b\\config.json' (macOS: no such file). A name the
+    server lists picks that model."""
+    from songe import cli
+    from songe.config import Config
+    from songe.models import ModelRef, discovery
+    from songe.platform import Memory
+
+    refs = []
+    for tag in ("qwen3:4b", "qwen3:8b"):
+        blob = tmp_path / "blobs" / f"sha256-{tag.replace(':', '-')}"
+        blob.parent.mkdir(parents=True, exist_ok=True)
+        blob.write_bytes(b"GGUF")
+        refs.append(ModelRef("ollama", tag, "gguf", blob, "qwen3"))
+    monkeypatch.setattr(discovery, "ollama", lambda **kw: refs)
+    monkeypatch.setattr(cli, "detect_agent_binding", lambda: ("", ""))
+    monkeypatch.setattr(cli.shutil, "which", lambda name: None)
+    monkeypatch.setattr(
+        "songe.platform.current",
+        lambda: SimpleNamespace(
+            name="test",
+            accelerators=lambda: [],
+            memory=lambda: Memory(10**9, 9 * 10**8),
+        ),
+    )
+    monkeypatch.chdir(tmp_path)
+    root = tmp_path / "installation"
+    args = cli.parser().parse_args(
+        [
+            "init",
+            "--upstream",
+            "ollama",
+            "--upstream-url",
+            "http://127.0.0.1:9/v1",
+            "--model",
+            "qwen3:8b",
+            "--yes",
+            "--launchd-target",
+            str(tmp_path / "service.plist"),
+        ]
+    )
+    cli.initialize(args, root)
+    assert Config.load(root).base_identifier == "qwen3:8b"

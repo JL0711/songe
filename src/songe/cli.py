@@ -341,7 +341,13 @@ def initialize(args, root):
                     open_privacy_settings()
                 continue
         catalog_refs = list(refs)
-        if args.model:
+        # A name the server lists (an Ollama tag such as qwen3:4b) picks that
+        # model; only otherwise is --model a folder or file. Live (Windows): a
+        # tag was read as a folder and init failed on its ':' ([Errno 22]).
+        named = [r for r in refs if args.model and r.serving_id == args.model.as_posix()]
+        if named:
+            refs = named
+        elif args.model:
             selected = args.model.expanduser().resolve()
             refs = [r for r in refs if r.path.resolve() == selected]
             if not refs:
