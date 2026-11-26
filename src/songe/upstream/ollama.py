@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import re
+from functools import cache
 from pathlib import Path
 
 import httpx
@@ -11,6 +12,15 @@ from ..models import discovery
 from .protection import admit_load, claim, close_owned, guarded_load, live_claims
 
 IO_CHUNK_BYTES = 1024 * 1024  # Bounded streaming IO, not a model-size threshold.
+
+
+@cache
+def _tls():
+    """One TLS context for every client made here. By default httpx builds a new
+    one for each client and reads the whole certificate bundle again: about
+    200 ms on Windows, paid twice on every request the proxy relays (it asks
+    /api/ps while making sure the model is served)."""
+    return httpx.create_ssl_context(trust_env=False)
 
 
 def _tag(identifier):
@@ -44,7 +54,10 @@ class Ollama:
 
     def client(self):
         return httpx.AsyncClient(
-            transport=self.transport, timeout=self.timeout, trust_env=False
+            transport=self.transport,
+            timeout=self.timeout,
+            trust_env=False,
+            verify=_tls(),
         )
 
     async def _request(self, method, path, **kwargs):

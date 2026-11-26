@@ -647,3 +647,29 @@ async def test_ollama_lists_what_it_holds_so_background_work_never_loads_a_model
     upstream.routes["songe/qwen3-8b"] = "qwen3:8b"  # the user's model, reused
     assert await scheduler.loaded_identifiers() == {
         "qwen3:8b", "llama3", "llama3:latest", "songe/qwen3-8b"}
+
+
+async def test_ollama_clients_share_one_tls_context(monkeypatch):
+    """Live (Windows, Ollama): every request through the proxy built two httpx
+    clients while making sure the model was served, and each read the
+    certificate bundle again (about 200 ms each), so every answer came 0.47 s
+    late. Clients made for Ollama share one TLS context."""
+    import ssl
+
+    from songe.upstream import ollama
+
+    loads = []
+    real = ssl.SSLContext.load_verify_locations
+
+    def counted(self, *args, **kwargs):
+        loads.append(1)
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(ssl.SSLContext, "load_verify_locations", counted)
+    if hasattr(ollama, "_tls"):
+        ollama._tls.cache_clear()
+    upstream = Ollama(config("ollama"))
+    for _ in range(3):
+        async with upstream.client():
+            pass
+    assert len(loads) <= 1
