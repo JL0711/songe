@@ -1036,6 +1036,19 @@ def guard(
     return None
 
 
+def started_bytes():
+    """This process's bytes as its platform counts them, or None."""
+    try:
+        return current().process_bytes(os.getpid())
+    except Exception:  # noqa: BLE001 - no reading: the floor below stays as it was
+        return None
+
+
+# This interpreter when the guard was imported, before it loaded anything
+# heavy: the least a child Python started from it needs.
+STARTED_BYTES = started_bytes()
+
+
 def guarded_run(
     argv,
     timeout=None,
@@ -1066,6 +1079,11 @@ def guarded_run(
         if hasattr(platform, "process_bytes")
         else 0
     )
+    if interpreter_bytes and STARTED_BYTES:
+        # Not what this process holds now: measuring holds the model it
+        # trains by the time it exports, and counting that in asked room
+        # for a second copy before every export started.
+        interpreter_bytes = min(interpreter_bytes, STARTED_BYTES)
     memory = capture_baseline(
         platform,
         policy=policy,

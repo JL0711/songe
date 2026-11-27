@@ -81,6 +81,38 @@ def test_oversize_or_critical_never_launches(monkeypatch, pressure):
     )
 
 
+def test_a_child_is_not_asked_room_for_the_model_its_parent_holds(monkeypatch):
+    """Live (M5 Pro 24 GB, qwen3:4b on MLX): measuring exports while it holds
+    the model it trains, about 10 GB of its own footprint. Every export was
+    refused before it started (admission_prediction), whatever the export
+    itself needed; the Deep Dream failed there two nights running."""
+    gb = 1 << 30
+    launched = []
+
+    def launch(*args, **kwargs):
+        launched.append(args)
+        return SimpleNamespace(
+            pid=12345,
+            returncode=0,
+            poll=lambda: 0,
+            communicate=lambda **kwargs: (b"done", b""),
+            wait=lambda: 0,
+        )
+
+    monkeypatch.setattr(memory.subprocess, "Popen", launch)
+    monkeypatch.setattr(memory, "STARTED_BYTES", gb // 4, raising=False)
+    p = platform(Memory(24 * gb, 9 * gb, "normal"))
+    p.process_bytes = lambda pid: 10 * gb
+
+    assert memory.guarded_run(["export"], platform=p).stdout == b"done"
+    assert launched
+    # What it took when it started still counts.
+    p = platform(Memory(24 * gb, gb // 8, "normal"))
+    p.process_bytes = lambda pid: 10 * gb
+    with pytest.raises(memory.MemoryPressure):
+        memory.guarded_run(["export"], platform=p)
+
+
 def run_guard(
     monkeypatch,
     samples,
