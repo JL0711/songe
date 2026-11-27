@@ -314,6 +314,12 @@ class TorchBackend:
                 bnb_4bit_use_double_quant=True,
             )
             kwargs["device_map"] = {"": self.device}
+        elif self.device.type in {"cuda", "xpu"}:
+            # Read straight onto the card, shard by shard. Without a device
+            # map the whole bf16 model is first read into system memory and
+            # then copied over: a 4B on a 12 GB card peaked at 8.8 GB of RAM
+            # (2.3 GB with it), and Deep Dreams were stopped for memory.
+            kwargs["device_map"] = {"": self.device}
         if self.split:
             # Each GPU holds a share of the layers ("auto" balances them by
             # size within what each has free); the input goes to the first,

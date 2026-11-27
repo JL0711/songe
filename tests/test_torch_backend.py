@@ -171,6 +171,42 @@ def test_calibration_samples_full_response_even_if_eos_is_first(backend):
         generation.eos_token_id = old
 
 
+def test_a_bf16_base_is_read_straight_onto_the_card(tmp_path, monkeypatch):
+    """A 4B on a 12 GB card that holds it in bf16 (Windows, RTX 5070 Ti, 32 GB):
+    loaded without a device map, the whole model went through system memory
+    first, 8.8 GB at peak against 2.3 GB read straight onto the card, and the
+    Deep Dream's measuring was stopped for memory."""
+    import transformers
+
+    import songe.backends.torch as torch_backend
+
+    config = torch_config(tiny_model(tmp_path / "model"))
+    loaded = {}
+
+    class Loaded(Exception):
+        pass
+
+    def from_pretrained(model, **kwargs):
+        loaded.update(kwargs)
+        raise Loaded
+
+    monkeypatch.setattr(
+        torch_backend, "select_device", lambda *_: torch.device("cuda")
+    )
+    monkeypatch.setattr(torch_backend, "free_memory", lambda *_: 1 << 40)
+    monkeypatch.setattr(torch, "Generator", lambda **_: SimpleNamespace(manual_seed=id))
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: True)
+    monkeypatch.setattr(
+        transformers.AutoModelForCausalLM, "from_pretrained", from_pretrained
+    )
+    with pytest.raises(Loaded):
+        TorchBackend(config)
+
+    assert "quantization_config" not in loaded
+    assert loaded["dtype"] == torch.bfloat16
+    assert loaded["device_map"] == {"": torch.device("cuda")}
+
+
 def test_cpu_requires_explicit_training_choice(tmp_path):
     config = torch_config(tiny_model(tmp_path / "model"))
     config.torch_options["force_cpu"] = False
