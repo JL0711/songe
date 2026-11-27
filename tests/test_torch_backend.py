@@ -207,6 +207,64 @@ def test_a_bf16_base_is_read_straight_onto_the_card(tmp_path, monkeypatch):
     assert loaded["device_map"] == {"": torch.device("cuda")}
 
 
+def on_a_card(monkeypatch, free):
+    """A TorchBackend on a CUDA card whose free bytes `free()` reports; the
+    load itself is not run."""
+    import transformers
+
+    import songe.backends.torch as torch_backend
+
+    class Loaded(Exception):
+        pass
+
+    def from_pretrained(model, **kwargs):
+        raise Loaded
+
+    monkeypatch.setattr(
+        torch_backend, "select_device", lambda *_: torch.device("cuda")
+    )
+    monkeypatch.setattr(torch_backend, "free_memory", lambda *_: free())
+    monkeypatch.setattr(torch, "Generator", lambda **_: SimpleNamespace(manual_seed=id))
+    monkeypatch.setattr(torch.cuda, "is_bf16_supported", lambda: True)
+    monkeypatch.setattr(
+        transformers.AutoModelForCausalLM, "from_pretrained", from_pretrained
+    )
+    return Loaded
+
+
+def test_a_second_model_counts_the_memory_this_process_freed(tmp_path, monkeypatch):
+    """Windows, RTX 5070 Ti 12 GB, qwen3:4b in bf16: measuring loads the
+    exported candidate beside the model that just trained. The card reported
+    11.8 GB used, most of it blocks the training had freed but the allocator
+    kept, so the candidate found 0 bytes free and the Deep Dream failed."""
+    config = torch_config(tiny_model(tmp_path / "model"))
+    cached = []
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: cached.append(True))
+    loaded = on_a_card(monkeypatch, lambda: 3 << 30 if cached else 0)
+
+    with pytest.raises(loaded):
+        TorchBackend(config, train=False)
+
+    assert cached
+
+
+def test_a_full_card_is_out_of_memory_not_a_model_it_cannot_load(
+    tmp_path, monkeypatch
+):
+    """A ValueError while loading is taken for a capability error, and the
+    same one twice marks the model unsupported for good (#281)."""
+    from songe.sleep.calibrate import device_full
+
+    config = torch_config(tiny_model(tmp_path / "model"))
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    on_a_card(monkeypatch, lambda: 0)
+
+    with pytest.raises(MemoryError) as raised:
+        TorchBackend(config, train=False)
+
+    assert device_full(raised.value)
+
+
 def test_cpu_requires_explicit_training_choice(tmp_path):
     config = torch_config(tiny_model(tmp_path / "model"))
     config.torch_options["force_cpu"] = False

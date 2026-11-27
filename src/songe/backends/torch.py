@@ -273,7 +273,16 @@ class TorchBackend:
             )
             self.devices = self.devices[:needed]
         self.split = len(self.devices) > 1
+        if self.device.type == "cuda":
+            # Blocks this process freed stay with its allocator, and the card
+            # reports them as used: a candidate loaded beside the model that
+            # just trained (measuring's evaluation) found nothing free.
+            torch.cuda.empty_cache()
         self.available_bytes = sum(free_memory(torch, d) for d in self.devices)
+        if self.available_bytes <= 0 and self.device.type == "cuda":
+            # A full card, not a model this machine cannot load: a ValueError
+            # here is a capability error, and twice marks the model unsupported.
+            raise MemoryError(f"{self.device} out of memory: nothing free to load into")
         if self.packed_experts:
             self.quantized = True  # the base is compact; the memory savers apply
         else:
