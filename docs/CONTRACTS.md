@@ -91,11 +91,11 @@ or by auto-dream:
   them in one call (merges same-meaning lessons, drops ones that fit only one
   kind of task, rewrites each as one short instruction; the candidates as they
   are if its answer is unusable), at most `prompt_lessons` and about 150
-  tokens. Background work never loads a model: an automatic Quick Dream
-  waits when the learner's model is not loaded. A pressed Quick Dream on
-  Ollama or LM Studio, and a pressed Deep Dream (Dream on the page, or
-  `songe sleep`, whose reading loads it at most once per quiet period) for
-  its reading and practice, loads it with the server's own load (Ollama: an
+  tokens. An automatic Quick Dream never loads a model: it waits when the
+  learner's model is not loaded. A pressed Quick Dream on Ollama or LM
+  Studio, and a Deep Dream (pressed on the page; or `songe sleep`, or
+  automatic, whose reading loads it at most once per quiet period) for its
+  reading and practice, loads it with the server's own load (Ollama: an
   empty-prompt `/api/generate`; LM Studio: its load) when the memory
   admission Songe uses for its own versions allows (sized by the weights;
   weights Songe cannot measure are not loaded: `load_unknown`; without the
@@ -653,8 +653,9 @@ Wake uses real held-out conversations and the existing fixed general anchors
 - **Read** and **Practice** run in idle gaps with the model already loaded on
   the model server, like the reply review: never alongside a training child,
   never while an answer streams, and stopped the moment the user returns. They
-  never load a model, except for a pressed Dream (see Quick Dream above); with
-  none loaded the stage waits with code `model_server`. Results are stored per
+  never load a model, except for a Deep Dream or a pressed Quick Dream (see
+  Quick Dream above); with none loaded the stage waits with code
+  `model_server`. Results are stored per
   model and per conversation revision,
   so each conversation is read once and a stopped stage resumes where it was.
 - **Train**, **Check** and **Result** run in the guarded worker child, as today.

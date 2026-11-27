@@ -1477,6 +1477,33 @@ async def test_songe_sleep_loads_the_model_to_read_once_per_quiet_period(config,
     assert [g.get("keep_alive") for g in generated] == [None, 0, None, 0] and running == []
 
 
+async def test_an_automatic_deep_dream_loads_the_model_to_read_and_a_quick_dream_never_does(
+    config, store, monkeypatch, tmp_path
+):
+    """Live (Mac, qwen3:4b on Ollama): Ollama unloaded the model 5 minutes
+    after the last request, and the Deep Dream, which starts after 20 minutes
+    of quiet, skipped reading and went on to measuring with 0 practice scenes.
+    It loads the model as a press does, and learning waits until it is
+    released; an automatic Quick Dream still waits for the model."""
+    running = []
+    upstream, handler, generated = fake_ollama(tmp_path, running)
+    scheduler, learner, asked = pressed_setup(config, store, monkeypatch, tmp_path, upstream, ollama=handler)
+
+    async def nothing():
+        return None
+
+    scheduler.discover_models = scheduler.next_model = nothing  # only its reading here
+    scheduler.last_traffic -= config.quick_quiet_seconds + 1
+    await scheduler.tick()
+    assert generated == [] and asked == []  # Quick Dream: waits, loads nothing
+    scheduler.last_traffic -= config.deep_quiet_seconds
+    await scheduler.tick()
+    assert scheduler.reason == "Reading your conversations"  # not measuring beside it
+    await asyncio.gather(*scheduler.release_tasks.values())
+    assert ("learner", "classify") in asked and ("learner", "dream") in asked
+    assert [g.get("keep_alive") for g in generated] == [None, 0] and running == []
+
+
 def test_a_pi_compaction_is_not_a_conversation_and_its_continuation_joins(store):
     """Live demo: pi's summarise calls were read as separate sessions and the
     user's conversation was split from its continuation."""

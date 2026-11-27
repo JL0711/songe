@@ -3294,11 +3294,11 @@ class ModelScheduler(Scheduler):
         scenes (Deep Dream's first step; never in short pauses). seconds: a
         reading budget (Quick Dream). quick: publish the prompt lessons after
         reading (a Deep Dream's reading does too, before it writes practice).
-        load: a requested Deep Dream's reading, which loads a learner's model
-        that is not loaded, as a press does (load_to_read: once per quiet
-        period, released after); otherwise it never loads a model, and a
-        learner whose model is not loaded waits. Returns how many sessions
-        were read and scenes written."""
+        load: a Deep Dream's reading, which loads a learner's model that is
+        not loaded, as a press does (load_to_read: once per quiet period,
+        released after); otherwise it never loads a model, and a learner
+        whose model is not loaded waits. Returns how many sessions were read
+        and scenes written."""
         if self.installation_config.learning != "dreams":
             return 0
         if getattr(self, "reading_task", None):
@@ -3858,10 +3858,12 @@ class ModelScheduler(Scheduler):
             # off ("a Dream already started finishes"): after a restart its
             # background reading is gone and this is the only reader (live,
             # Inkling on Modal: 7 of 12 conversations skipped, no practice,
-            # straight to measuring). It loads that model as a press does
-            # (songe sleep has no other reader).
+            # straight to measuring). Requested or not, it loads that model as
+            # a press does: it starts after a quiet time longer than servers
+            # keep an unused model (Ollama: 5 minutes), and the load is
+            # released before measuring or training, which need far more.
             await self.read_sessions(
-                practice=True, only=asked if requested else None, load=requested
+                practice=True, only=asked if requested else None, load=True
             )
         elif quiet >= self.installation_config.quick_quiet_seconds and not underway:
             # Not while a Deep Dream is under way (it publishes the prompt
