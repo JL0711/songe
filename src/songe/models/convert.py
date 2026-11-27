@@ -1,8 +1,10 @@
 """Immutable trainable-base caches. Heavy libraries live in guarded children."""
 
+import functools
 import hashlib
 import json
 import shutil
+import subprocess
 import sys
 import tempfile
 from dataclasses import replace
@@ -292,6 +294,49 @@ def _transformers_reads(source):
         # anything else (a damaged file) is the converter's to report.
         return "not supported" not in str(exc)
     return True
+
+
+# How the child below says transformers does not read the architecture
+# (EX_DATAERR); any other end means it cannot tell.
+UNREADABLE = 65
+
+
+def untrainable(config):
+    """Why this model's GGUF cannot be trained here (trainable_base's own
+    check: transformers does not read its architecture), or None: it reads,
+    or this cannot tell and the converter says. Asked before any disk is: a
+    conversion that can never run must not wait for room to run in."""
+    ref = config.model_ref
+    source = Path(ref.get("path") or "")
+    if ref.get("format") != "gguf" or not source.is_file():
+        return None
+    try:
+        read_gguf(source)
+    except Exception:  # noqa: BLE001 - a damaged file is the converter's to report
+        return None
+    if _reads_in_child(str(source), source_key(source)):
+        return None
+    from ..wording import gguf_untrainable
+
+    return gguf_untrainable(ref.get("architecture"))
+
+
+@functools.lru_cache(maxsize=64)
+def _reads_in_child(source, key):
+    """_transformers_reads in a child: the service keeps torch out of its
+    process. Once per file (key) while the service runs: packages change
+    only with a reinstall, which restarts it."""
+    code = (
+        "import sys; from songe.models.convert import _transformers_reads; "
+        f"sys.exit(0 if _transformers_reads(sys.argv[1]) else {UNREADABLE})"
+    )
+    try:
+        result = subprocess.run(
+            [sys.executable, "-c", code, source], capture_output=True, timeout=300
+        )
+    except (OSError, subprocess.SubprocessError):
+        return True  # Cannot tell here; the converter itself says.
+    return result.returncode != UNREADABLE
 
 
 def _convert(source, destination, kind, platform, runner, identity):

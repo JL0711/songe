@@ -2484,6 +2484,35 @@ class ModelScheduler(Scheduler):
         needed = slow_kernels(self.config_for(model).model)
         return slow_kernels_line(needed) if needed else None
 
+    async def cannot_train(self, model):
+        """Whether the selected model, not measured yet, cannot train here at
+        all, found from its files before anything waits on disk or memory
+        for it (live: deepseek-coder-v2:16b, a deepseek2 GGUF nothing here
+        reads, waited for 163.8 GB to convert, "Free up disk space"). The
+        same file and packages always answer the same: final at once, not
+        tried twice as an error from measuring is (#281). A pressed Deep
+        Dream ends in the note saying why."""
+        from .models import registry
+        from .models.convert import untrainable
+
+        if registry.find(self.installation_store, model)["support"] != "pending":
+            return False
+        why = await asyncio.to_thread(untrainable, self.config)
+        if not why:
+            return False
+        registry.support(self.installation_store, model, "unsupported", why)
+        # Either would stand in for the reason wherever the model is listed.
+        self.store.set("disk_wait", None)
+        self.store.set("child_error", None)
+        if self.installation_store.get("requested_model") == model:
+            # Used up, as by a run that starts; the note as when measuring
+            # finds it (carry_on).
+            self.installation_store.set("requested_model", None)
+            self.installation_store.set("requested_sleep", False)
+            self.carry_on(model, {"nights": len(self.store.nights())}, calibrating=True,
+                          failed=True, interrupted=False, stopped_by=None, memory_stop=False)
+        return True
+
     async def training_wait(self, model):
         """What this model's training waits on right now, in a few words; None
         when it can start. The same conditions the scheduler waits on, minus
@@ -3943,6 +3972,8 @@ class ModelScheduler(Scheduler):
             self.reason = "Waiting for free memory"
             self.active_model = None
             return
+        if model is not None and await self.cannot_train(model):
+            model = None  # nothing to start for it: below says what waits
         if model is None:
             from .status import experience_wait
 

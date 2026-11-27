@@ -371,6 +371,90 @@ async def test_first_idle_gap_preflights_then_measures_and_retries(
     await scheduler.guard_task
 
 
+@pytest.mark.parametrize("answer", ["not read", "read", "check failed"])
+async def test_a_gguf_nothing_here_can_train_does_not_wait_for_disk(
+    volumes, monkeypatch, answer
+):
+    """Live (Windows, fresh install): deepseek-coder-v2:16b, a deepseek2 GGUF
+    transformers does not read, was "Not supported yet · deepseek2" in
+    `songe models`, yet its Deep Dream waited for 163.8 GB of free disk to
+    convert it ("Free up disk space"): a conversion that could never run.
+    Whether it can train is asked first, from the file. An answer that says
+    nothing (it reads, no torch to tell, the check failed) waits as before."""
+    pytest.importorskip("gguf")
+    from songe import schedule
+    from songe.api import snapshot
+    from songe.models import convert
+    from songe.wording import gguf_untrainable, model_problem, status_lines
+    from tests.crossplatform_helpers import write_gguf
+    from tests.test_schedule import good
+
+    _, external, free, store, config = volumes
+    source = write_gguf(
+        Path(config.models_dir) / "deepseek-coder-v2-16b.gguf", architecture="deepseek2"
+    )
+    config.model = str(source)
+    config.model_ref |= {"path": str(source), "format": "gguf", "architecture": "deepseek2"}
+    config.save(store.root)
+    registry.migrate(config, store)
+    model = registry.entries(store)[0]["id"]
+    hardware = SimpleNamespace(
+        name="test",
+        memory=lambda: Memory(24 * GB, 20 * GB),
+        accelerators=lambda: [Accel("cuda", "fake", 8 * GB, 8 * GB)],
+        keep_awake=lambda pid: None,
+    )
+    scheduler = schedule.ModelScheduler(config, store, SimpleNamespace(), hardware)
+    scheduler.last_traffic -= 2000
+    monkeypatch.setattr(schedule, "probe", lambda *a: good())
+    monkeypatch.setattr(
+        storage, "phase_requirements", lambda *a, **kw: [(external, 163_800_000_000)]
+    )
+    free[external] = 113_400_000_000
+    launched, asked = [], []
+
+    async def spawn(*args, **kwargs):
+        launched.append(args)
+
+    monkeypatch.setattr(schedule.asyncio, "create_subprocess_exec", spawn)
+    run = subprocess.run
+
+    def child(argv, **kwargs):
+        if argv[-1] != str(source):
+            return run(argv, **kwargs)
+        # The child that asks transformers about the file: torch stays out
+        # of the service's own process.
+        asked.append(argv[0])
+        codes = {"not read": convert.UNREADABLE, "read": 0, "check failed": 1}
+        return SimpleNamespace(returncode=codes[answer])
+
+    monkeypatch.setattr(subprocess, "run", child)
+    store.set("requested_model", model)  # Dream pressed on its page
+    store.set("requested_sleep", True)
+    await scheduler.tick()
+    assert not launched
+    row = registry.find(store, model)
+    status = dict(status_lines(snapshot(config, store, scheduler, live=True)))
+    if answer != "not read":
+        assert row["support"] == "pending"
+        assert scheduler.reason == f"Needs 163.8 GB free on {external}; 113.4 GB available"
+        assert status["now"].startswith("Waiting for disk space")
+        return
+    assert row["support"] == "unsupported"
+    assert row["reason"] == gguf_untrainable("deepseek2")
+    assert asked == [sys.executable]  # once, before any disk was asked for
+    assert store.scoped(model).get("disk_wait") is None
+    assert "disk" not in (status["now"] + status["next"]).lower()
+    assert "disk" not in str(await scheduler.sleep_wait())
+    listed = snapshot(config, store, scheduler, live=True)["models"][0]
+    assert model_problem(listed) == (
+        "Songe cannot train deepseek2 from a GGUF file · it keeps teaching it with notes."
+    )
+    # The pressed Deep Dream ends in the note saying why, its request used up.
+    assert store.scoped(model).get("dream_stopped")["detail"] == row["reason"]
+    assert store.get("requested_model") is None and not store.get("requested_sleep")
+
+
 @pytest.mark.parametrize(
     "module,args",
     [
