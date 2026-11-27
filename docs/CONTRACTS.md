@@ -93,7 +93,9 @@ or by auto-dream:
   are if its answer is unusable), at most `prompt_lessons` and about 150
   tokens. Background work never loads a model: an automatic Quick Dream
   waits when the learner's model is not loaded. A pressed Quick Dream on
-  Ollama or LM Studio loads it with the server's own load (Ollama: an
+  Ollama or LM Studio, and a pressed Deep Dream (Dream on the page, or
+  `songe sleep`, whose reading loads it at most once per quiet period) for
+  its reading and practice, loads it with the server's own load (Ollama: an
   empty-prompt `/api/generate`; LM Studio: its load) when the memory
   admission Songe uses for its own versions allows (sized by the weights;
   weights Songe cannot measure are not loaded: `load_unknown`; without the
@@ -101,7 +103,8 @@ or by auto-dream:
   The load does not hold the lock the agent's requests wait on, and a second
   press meanwhile continues the first. While loaded for the press the model
   is listed only to that press's own work, so no other reading starts on it
-  and learning waits. It is released once the Quick Dream is done (Ollama
+  and learning waits. It is released once the Quick Dream (the Deep Dream's
+  reading and practice) is done (Ollama
   `keep_alive: 0`, confirmed by `/api/ps`; LM Studio unload), also when it
   fails, in its own task that waits until no request is in flight and no
   reader is on it (retried, never dropped), and checks again right before the
@@ -650,8 +653,9 @@ Wake uses real held-out conversations and the existing fixed general anchors
 - **Read** and **Practice** run in idle gaps with the model already loaded on
   the model server, like the reply review: never alongside a training child,
   never while an answer streams, and stopped the moment the user returns. They
-  never load a model; with none loaded the stage waits with code
-  `model_server`. Results are stored per model and per conversation revision,
+  never load a model, except for a pressed Dream (see Quick Dream above); with
+  none loaded the stage waits with code `model_server`. Results are stored per
+  model and per conversation revision,
   so each conversation is read once and a stopped stage resumes where it was.
 - **Train**, **Check** and **Result** run in the guarded worker child, as today.
 

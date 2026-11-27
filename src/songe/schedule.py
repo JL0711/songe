@@ -1740,6 +1740,13 @@ MEMORY_TRIES = 3     # memory stops of a pressed Deep Dream before its note
 FIT_WAIT_SECONDS = 1800  # a pressed Deep Dream waits this long for memory to train
 CAPACITY_EDGES = 3   # measuring runs that reach the machine's edge before its note
 MEMORY_BACKOFF = 60  # seconds before trying again, times the tries so far
+# Why a pressed Deep Dream reads nothing when load_for_press cannot load the
+# learner's model, in read_now's words.
+LOAD_WAITS = {
+    "load_memory": "not enough free memory to load the model",
+    "load_unknown": "Songe can't measure the model to check memory",
+    "no_model": "no model is loaded to read with",
+}
 
 
 def heldout_short(config, store):
@@ -1798,8 +1805,9 @@ class ModelScheduler(Scheduler):
         # model: {"version", "used"} for a model Songe loaded for a press
         # (load_for_press); "used" once the agent asks for it (ensure_model).
         self.press_loads = {}
-        self.pressing = set()  # models whose Quick Dream press is getting ready
+        self.pressing = set()  # models whose pressed Dream is getting ready
         self.release_tasks = {}
+        self.read_loads = {}  # model: traffic revision of its last load_to_read
         self.deep_cancelled_at = float("-inf")  # monotonic time of the last Cancel
         super().__init__(config, store, upstream, platform)
 
@@ -2078,8 +2086,11 @@ class ModelScheduler(Scheduler):
 
     async def read_sessions_now(self, model=None):
         """Dream under learning = "dreams": read sessions and write practice
-        now instead of after the quiet time."""
+        now instead of after the quiet time. A press for one model loads it
+        when it is not loaded and there is something to read or practise, as
+        a pressed Quick Dream does, and releases it once that is done."""
         from .models import registry
+        from .practice import store as practice_store
         from .reading import store as reading
 
         waiting = 0
@@ -2088,15 +2099,55 @@ class ModelScheduler(Scheduler):
                 learner = self.installation_store.scoped(row["id"])
                 waiting += len(await asyncio.to_thread(reading.pending, learner))
         running = getattr(self, "dream_task", None)
-        if getattr(self, "reading_task", None) or (running and not running.done()):
+        if (
+            getattr(self, "reading_task", None)
+            or (running and not running.done())
+            or model in self.pressing
+            or model in self.press_loads
+        ):
             return waiting, ""  # Already reading.
-        sample = await asyncio.to_thread(self.platform.memory)
-        if sample.pressure != "normal":
-            return 0, "memory pressure is high"
-        self.dream_task = asyncio.create_task(
-            self.read_sessions(force=True, only=model, practice=True)
-        )
-        return waiting, ""
+        # Marked before the next await: a second press while this one loads
+        # the model continues it instead of loading again.
+        self.pressing.add(model)
+        token = PRESSING.set(model)
+        started = False
+        try:
+            sample = await asyncio.to_thread(self.platform.memory)
+            if sample.pressure != "normal":
+                return 0, "memory pressure is high"
+            probe_reader = None if model is None else await self.reader_for(model)
+            if probe_reader is not None:
+                await probe_reader.close()
+            elif model is not None and (waiting or await asyncio.to_thread(
+                practice_store.wanted,
+                self.installation_store.scoped(model),
+                self.config_for(model).practice_per_signal,
+            )):
+                # Reading skips a model that is not loaded: the press said
+                # "started" and read nothing (live: Ollama had unloaded it
+                # after its default 5 minutes).
+                why = await self.load_to_read(model)
+                probe_reader = None if why else await self.reader_for(model)
+                if probe_reader is None:
+                    return 0, LOAD_WAITS[why or "no_model"]
+                await probe_reader.close()
+
+            async def read_then_release():
+                PRESSING.set(model)
+                try:
+                    return await self.read_sessions(force=True, only=model, practice=True)
+                finally:
+                    self.pressing.discard(model)
+                    self.schedule_release(model)
+
+            self.dream_task = asyncio.create_task(read_then_release())
+            started = True
+            return waiting, ""
+        finally:
+            PRESSING.reset(token)
+            if not started:
+                self.pressing.discard(model)
+                self.schedule_release(model)
 
     async def read_lessons_now(self, model=None):
         """Read the waiting conversations now, nothing more (the Deep Dream
@@ -2327,6 +2378,15 @@ class ModelScheduler(Scheduler):
         if model in self.press_loads:
             logger.info("press_loaded %s", identifier)
         return None
+
+    async def load_to_read(self, model):
+        """load_for_press for a Deep Dream's reading and practice, released
+        by its caller (schedule_release). The scheduler's reading loads a
+        model at most once per quiet period (read_loads, see read_sessions):
+        practice that cannot be written stays wanted, and a load on every
+        tick would never let learning get past reading."""
+        self.read_loads[model] = self.traffic_revision
+        return await self.load_for_press(model)
 
     def schedule_release(self, model):
         """Release a press's load in its own task: it may wait for the agent's
@@ -3225,7 +3285,8 @@ class ModelScheduler(Scheduler):
         return False
 
     async def read_sessions(
-        self, *, force=False, only=None, practice=False, seconds=None, quick=False
+        self, *, force=False, only=None, practice=False, seconds=None, quick=False,
+        load=False,
     ):
         """Idle gaps read new sessions into signals (learning = "dreams"), the
         newest first, each learner with its own current serving version: the
@@ -3233,8 +3294,11 @@ class ModelScheduler(Scheduler):
         scenes (Deep Dream's first step; never in short pauses). seconds: a
         reading budget (Quick Dream). quick: publish the prompt lessons after
         reading (a Deep Dream's reading does too, before it writes practice).
-        Never loads a model; a learner whose model is not loaded
-        waits. Returns how many sessions were read and scenes written."""
+        load: a requested Deep Dream's reading, which loads a learner's model
+        that is not loaded, as a press does (load_to_read: once per quiet
+        period, released after); otherwise it never loads a model, and a
+        learner whose model is not loaded waits. Returns how many sessions
+        were read and scenes written."""
         if self.installation_config.learning != "dreams":
             return 0
         if getattr(self, "reading_task", None):
@@ -3283,7 +3347,13 @@ class ModelScheduler(Scheduler):
 
                 version = await asyncio.to_thread(learner.version)
                 identifier = (version or {}).get("identifier") or row["id"]
-                if loaded is not None and identifier not in loaded:
+                absent = loaded is not None and identifier not in loaded
+                if absent and not (
+                    load
+                    and row["id"] not in self.pressing
+                    and row["id"] not in self.press_loads
+                    and self.read_loads.get(row["id"]) != self.traffic_revision
+                ):
                     continue  # Waits for its own model (code model_server).
                 per_signal = self.config_for(row["id"]).practice_per_signal
                 waiting = await asyncio.to_thread(reading.pending, learner)
@@ -3316,6 +3386,8 @@ class ModelScheduler(Scheduler):
                     if quick:
                         await self.quick_dream(row["id"])
                     continue
+                if absent and await self.load_to_read(row["id"]):
+                    continue  # Waits for memory to load it, or for its server.
                 traffic = self.last_traffic
                 url, served = await self.own_calls_endpoint(version, identifier)
                 reader = Reader(
@@ -3450,7 +3522,12 @@ class ModelScheduler(Scheduler):
                             })
                     return read + written
 
+                # A model loaded for this reading is listed to it alone (the
+                # lessons' examples ask it too) and released after it.
+                token = PRESSING.set(row["id"]) if absent else None
                 self.reading_task = asyncio.create_task(read_then_write())
+                if token is not None:
+                    PRESSING.reset(token)
                 try:
                     read = await self.reading_task
                 except asyncio.CancelledError:
@@ -3462,6 +3539,8 @@ class ModelScheduler(Scheduler):
                     self.reading_task = None
                     self.reading_activity = {}
                     await reader.close()
+                    if absent:
+                        self.schedule_release(row["id"])
                 if read:
                     logger.info("read_and_practice %s with %s", read, identifier)
                 done += read
@@ -3469,6 +3548,8 @@ class ModelScheduler(Scheduler):
         except Exception as exc:  # Reading waits for the next gap; serving goes on.
             self.reading_failed_at = time.monotonic()
             logger.warning("reading_failed %s: %s", type(exc).__name__, exc, exc_info=True)
+            if learner is not None:
+                self.schedule_release(learner.model_key)  # if it was loaded to read
             if practice and learner is not None:
                 learner.set("dream_preparing", None)
                 # A Deep Dream that stops says so on the page, and why.
@@ -3777,8 +3858,11 @@ class ModelScheduler(Scheduler):
             # off ("a Dream already started finishes"): after a restart its
             # background reading is gone and this is the only reader (live,
             # Inkling on Modal: 7 of 12 conversations skipped, no practice,
-            # straight to measuring).
-            await self.read_sessions(practice=True, only=asked if requested else None)
+            # straight to measuring). It loads that model as a press does
+            # (songe sleep has no other reader).
+            await self.read_sessions(
+                practice=True, only=asked if requested else None, load=requested
+            )
         elif quiet >= self.installation_config.quick_quiet_seconds and not underway:
             # Not while a Deep Dream is under way (it publishes the prompt
             # lessons itself before practice): live, a Quick Dream published

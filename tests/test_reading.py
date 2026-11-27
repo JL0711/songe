@@ -1408,6 +1408,75 @@ async def test_a_pressed_quick_dream_loads_and_releases_on_lm_studio(config, sto
     assert [m["identifier"] for m in upstream.ps] == ["learner"]
 
 
+async def test_a_pressed_deep_dream_loads_the_ollama_model_and_releases_it(config, store, monkeypatch, tmp_path):
+    """Live (Ollama, which unloads a model 5 minutes after its last request):
+    a pressed Deep Dream said "started" and read nothing, since reading skips
+    a model that is not loaded; only a pressed Quick Dream loaded it. It loads
+    it the same way, reads and writes practice with it, then releases it."""
+    from songe import schedule
+    from songe.practice import store as practice
+
+    running = []
+    upstream, handler, generated = fake_ollama(tmp_path, running)
+    scheduler, learner, asked = pressed_setup(config, store, monkeypatch, tmp_path, upstream, ollama=handler)
+    probes = schedule.Probes(available=True, thermal=0, power=schedule.Power(ac=True))
+    monkeypatch.setattr(schedule, "probe", lambda platform=None: probes)
+    assert (await scheduler.dream("learner", "deep"))["started"]
+    assert generated == [{"model": "learner", "prompt": "", "stream": False}]  # loaded at the press
+    await settle(scheduler)
+    assert ("learner", "classify") in asked and ("learner", "dream") in asked
+    assert practice.counts(learner)["written"]
+    assert generated[-1]["keep_alive"] == 0 and running == []
+    assert scheduler.press_loads == {} and upstream.owned == {}
+
+
+async def test_a_pressed_deep_dream_without_the_memory_to_load_says_why(config, store, monkeypatch, tmp_path):
+    from songe import schedule
+
+    running = []
+    upstream, handler, generated = fake_ollama(tmp_path, running)
+    scheduler, learner, asked = pressed_setup(
+        config, store, monkeypatch, tmp_path, upstream, available=0, ollama=handler)
+    probes = schedule.Probes(available=True, thermal=0, power=schedule.Power(ac=True))
+    monkeypatch.setattr(schedule, "probe", lambda platform=None: probes)
+    answer = await scheduler.dream("learner", "deep")
+    assert "replies wait · not enough free memory to load the model" in answer["message"]
+    assert generated == [] and asked == [] and getattr(scheduler, "dream_task", None) is None
+    assert learner.get("dream_preparing") is None and not scheduler.pressing
+
+
+async def test_songe_sleep_loads_the_model_to_read_once_per_quiet_period(config, store, monkeypatch, tmp_path):
+    """songe sleep's Deep Dream reads in the scheduler's own tick, which also
+    skipped a model that was not loaded. It loads it as a press does, and
+    releases it; once per quiet period, since practice that cannot be written
+    stays wanted and a load on every tick would never get past reading."""
+    running = []
+    upstream, handler, generated = fake_ollama(tmp_path, running)
+    scheduler, learner, asked = pressed_setup(config, store, monkeypatch, tmp_path, upstream, ollama=handler)
+
+    async def nothing():
+        return None
+
+    scheduler.discover_models = scheduler.next_model = nothing  # only its reading here
+    store.set("requested_sleep", True)
+    await scheduler.tick()
+    await asyncio.gather(*scheduler.release_tasks.values())
+    assert ("learner", "classify") in asked
+    assert [g.get("keep_alive") for g in generated] == [None, 0] and running == []
+    # A scene whose conversation is gone cannot be written: it stays wanted.
+    with store.connect() as db:
+        payload = {"id": "gone", "session": "gone", "type": "correction", "source": "user",
+                   "lesson": "Run the linter before every commit.", "exchanges": {"1": 999}, "revision": 1}
+        db.execute("INSERT INTO signals VALUES (?,?,?,?,?,NULL)",
+                   ("gone", learner.model_id, "gone", 1, json.dumps(payload)))
+    await scheduler.tick()
+    assert len(generated) == 2 and not scheduler.reading_busy()  # past reading, not loaded again
+    scheduler.traffic()  # the agent came back: the next quiet period loads it again
+    await scheduler.tick()
+    await asyncio.gather(*scheduler.release_tasks.values())
+    assert [g.get("keep_alive") for g in generated] == [None, 0, None, 0] and running == []
+
+
 def test_a_pi_compaction_is_not_a_conversation_and_its_continuation_joins(store):
     """Live demo: pi's summarise calls were read as separate sessions and the
     user's conversation was split from its continuation."""
