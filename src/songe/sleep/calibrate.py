@@ -390,6 +390,9 @@ def record_capacity_stop(store, saved):
         store.set("calibration", saved)
     size = saved.get("in_progress")
     state = saved.get("progress") or {}
+    if not size and not saved.get("rows"):
+        record_load_stop(store, saved)
+        return
     if not size or not state.get("target_sequence"):
         return
     config = (
@@ -436,6 +439,25 @@ def record_capacity_stop(store, saved):
     saved.pop("in_progress", None)
     save_progress(config, store, saved, state["target_sequence"], state["pool"])
     mark_capacity_samples(config, store, saved)
+
+
+def record_load_stop(store, saved):
+    """Stopped before its first probe, while loading the model: every try
+    loads the same model, so one with no more memory free is stopped the same
+    way. Live, on a 24 GB Mac with about 9 GB free, that was three tries of
+    an 8 GB model in four minutes, two at critical pressure. What the load
+    reached is kept, and measuring waits until that much is free (_measure)."""
+    stop = saved.get("memory_stop") or {}
+    reason = stop.get("stop_reason") or {}
+    observed = reason.get("observed") or {}
+    own_bytes = observed.get("tree_rss_bytes") or 0
+    drop = (reason.get("baseline") or {}).get("available", 0) - observed.get(
+        "available", 0
+    )
+    # As for a held size: only when the load caused at least half the drop.
+    if own_bytes and 0 < drop <= 2 * own_bytes:
+        saved["load_stopped_bytes"] = max(own_bytes, drop)
+        store.set("calibration", saved)
 
 
 # Phases whose memory grows with the probed length.
@@ -570,6 +592,11 @@ def _measure(config, root, lengths):
         )
         if next(left, None) is None:
             raise waiting_for_memory(saved)
+    stopped = saved.get("load_stopped_bytes")
+    if stopped and stopped + margin > baseline.available:
+        # The last try was stopped while loading (record_load_stop); with no
+        # more memory free, this one would be stopped the same way.
+        raise RuntimeError(f"measuring waits for {stopped / 1e9:.1f} GB of free memory")
     # Python 3.11/3.12's Windows monotonic clock can round short probes to zero.
     # Use the high-resolution performance counter for measured phase costs.
     loading = time.perf_counter()
@@ -621,6 +648,7 @@ def _measure(config, root, lengths):
         "hardware": hardware.dict(),
         "memory_baseline": asdict(baseline),
     }
+    saved.pop("load_stopped_bytes", None)  # this load got through
     save_progress(policy, store, saved, target, pool)
     if saved["progress"]["complete"]:
         # Existing measurements may already cover a changed pool. Learn its

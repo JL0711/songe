@@ -1317,3 +1317,46 @@ def test_a_held_smallest_size_waits_without_loading_the_model(
     with pytest.raises(RuntimeError, match="measuring waits"):
         calibrate._calibrate(config, store.root, (256,))
     assert loads == [1]
+
+
+def test_a_try_stopped_while_loading_waits_for_that_memory(
+    config, store, measured, monkeypatch
+):
+    """Live (M5 Pro 24 GB, qwen3:4b on Ollama, MLX bf16), with about 9 GB free:
+    the memory guard stopped three measuring tries in four minutes while they
+    loaded the 8 GB model, two at critical pressure. A stop while loading held
+    nothing, so each next try, a minute or two later, loaded the same model
+    with no more memory free."""
+    backend, _ = measured
+    loads = []
+    load = backend.__init__
+    monkeypatch.setattr(
+        backend, "__init__", lambda self, *a: loads.append(1) or load(self, *a)
+    )
+    calibrate._calibrate(config, store.root, (256,))
+
+    def stopped_loading(own_gb):
+        saved = store.get("calibration")
+        saved["rows"] = []
+        saved.pop("budget", None)
+        stop(saved, None, own_gb)  # 12.9 GB free before, 3.5 GB at the stop
+        store.set("calibration", saved)
+        calibrate.record_capacity_stop(store, saved)
+        loads.clear()
+        return store.get("calibration")
+
+    # The load reached more than this machine has free (20 GB): it waits.
+    assert stopped_loading(21.0)["load_stopped_bytes"] == 21 * 10**9
+    with pytest.raises(RuntimeError, match="measuring waits for 21.0 GB of free memory"):
+        calibrate._calibrate(config, store.root, (256,))
+    assert loads == []
+
+    # With that much free, it loads and measures, and the stop is over.
+    stopped_loading(8.4)
+    calibrate._calibrate(config, store.root, (256,))
+    assert loads == [1]
+    saved = store.get("calibration")
+    assert saved["rows"] and "load_stopped_bytes" not in saved
+
+    # Something else took most of the memory: a retry, as before.
+    assert "load_stopped_bytes" not in stopped_loading(2.0)
