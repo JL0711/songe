@@ -1244,3 +1244,28 @@ def test_a_length_that_failed_every_try_is_a_ceiling_to_bisect_below(config):
     # 9400 does not fit either: bisect below it.
     again = teacher_to_ask(config, asked, None, sizing)
     assert teacher_wanted(again) == [6000]
+
+
+def test_a_size_held_for_memory_is_not_a_capability_error(config, store, measured):
+    """Live (M5 Pro 24 GB, qwen3:4b on Ollama, MLX): measuring was stopped while
+    training its smallest size (13 tokens), so that size was held until
+    10.7 GB was free. The next try measured nothing and raised "max_sequence
+    cannot fit this tokenizer's prompts", a ValueError the child keeps as the
+    model's capability error; the same one on the try after marks the model
+    unsupported for good, for want of free memory."""
+    calibrate._calibrate(config, store.root, (256,))
+    smallest = min(store.get("calibration")["rows"], key=lambda r: r["sequence"])
+    saved = store.get("calibration")
+    saved["rows"] = []
+    saved.pop("budget", None)
+    saved["held"] = [
+        {k: smallest[k] for k in ("sequence", "response_tokens", "token_chunk", "accumulation")}
+        | {"kind": "sequence", "needed_bytes": 10**15}
+    ]
+    store.set("calibration", saved)
+
+    with pytest.raises(Exception) as caught:
+        calibrate._calibrate(config, store.root, (256,))
+
+    assert not isinstance(caught.value, ValueError)
+    assert "memory" in str(caught.value)

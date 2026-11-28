@@ -831,6 +831,15 @@ def _measure(config, root, lengths):
             save_progress(policy, store, saved, target, pool)
             print(json.dumps(row), flush=True)
     if not rows:
+        if waiting := held(saved, "sequence"):
+            # Every size left is held until the memory it needs is free again
+            # (record_capacity_stop): a wait, not something this model cannot
+            # do. As a ValueError it was kept as the model's capability error,
+            # and the same one on the next try marked it unsupported for good.
+            need = min(h["needed_bytes"] for h in waiting)
+            raise RuntimeError(
+                f"measuring waits for {need / 1e9:.1f} GB of free memory"
+            )
         raise ValueError("max_sequence cannot fit this tokenizer's prompts")
     measure_teachers(
         policy, store, saved, backend, platform, baseline, target, pool, teacher_target
