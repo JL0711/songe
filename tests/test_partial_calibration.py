@@ -1269,3 +1269,51 @@ def test_a_size_held_for_memory_is_not_a_capability_error(config, store, measure
 
     assert not isinstance(caught.value, ValueError)
     assert "memory" in str(caught.value)
+
+
+def test_a_held_smallest_size_waits_without_loading_the_model(
+    config, store, measured, monkeypatch
+):
+    """Live (M5 Pro 24 GB, qwen3:4b on Ollama, MLX), with the smallest size held
+    for 10.7 GB: each retry loaded the 8 GB model only to find nothing left to
+    measure. From 06:57 to 13:39 that was 22 loads; 6 were stopped by the memory
+    guard while loading, 3 at critical pressure, and each such stop reset the
+    retry backoff to 5 minutes."""
+    backend, _ = measured
+    loads = []
+    load = backend.__init__
+    monkeypatch.setattr(
+        backend, "__init__", lambda self, *a: loads.append(1) or load(self, *a)
+    )
+    calibrate._calibrate(config, store.root, (256,))
+    saved = store.get("calibration")
+    smallest = min(saved["rows"], key=lambda r: r["sequence"])
+    dims = ("sequence", "response_tokens", "token_chunk", "accumulation")
+
+    def hold(sequence):
+        saved["rows"] = []
+        saved.pop("budget", None)
+        saved["held"] = [
+            {k: smallest[k] for k in dims}
+            | {"sequence": sequence, "kind": "sequence", "needed_bytes": 10**15}
+        ]
+        store.set("calibration", saved)
+        loads.clear()
+
+    hold(smallest["sequence"])
+    with pytest.raises(RuntimeError, match="measuring waits for .* GB of free memory"):
+        calibrate._calibrate(config, store.root, (256,))
+    assert loads == []
+
+    # A larger size held: the sizes below it are still measured.
+    hold(smallest["sequence"] + 512)
+    calibrate._calibrate(config, store.root, (256,))
+    assert loads == [1]
+    assert store.get("calibration")["rows"]
+
+    # Saved before the smallest prompt was kept: found after loading, as before.
+    saved.pop("minimum_sequence", None)
+    hold(smallest["sequence"])
+    with pytest.raises(RuntimeError, match="measuring waits"):
+        calibrate._calibrate(config, store.root, (256,))
+    assert loads == [1]

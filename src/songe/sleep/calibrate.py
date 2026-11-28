@@ -552,6 +552,24 @@ def _measure(config, root, lengths):
         != [(a.kind, a.memory_total) for a in baseline.vram]
     ):
         saved, rows, failures = {}, [], []
+    smallest = saved.get("minimum_sequence")
+    if smallest and not rows and held(saved, "sequence"):
+        # With nothing measured yet, the sizes left to probe below a held one
+        # depend only on the smallest prompt this tokenizer allows (saved by
+        # the last run), not on the pool's target. When none is left, loading
+        # the model (8 GB for a 4B in bf16) only finds that out: live, 6 of 22
+        # such loads on a 24 GB Mac were stopped by the memory guard, 3 at
+        # critical pressure.
+        left = probe_sizes(
+            policy,
+            smallest,
+            lengths,
+            smallest,
+            rows,
+            failures + held(saved, "sequence"),
+        )
+        if next(left, None) is None:
+            raise waiting_for_memory(saved)
     # Python 3.11/3.12's Windows monotonic clock can round short probes to zero.
     # Use the high-resolution performance counter for measured phase costs.
     loading = time.perf_counter()
@@ -599,6 +617,7 @@ def _measure(config, root, lengths):
         "capacity_limits": failures,
         "samples": samples,
         "teacher_target_sequence": teacher_target,
+        "minimum_sequence": minimum,
         "hardware": hardware.dict(),
         "memory_baseline": asdict(baseline),
     }
@@ -831,15 +850,12 @@ def _measure(config, root, lengths):
             save_progress(policy, store, saved, target, pool)
             print(json.dumps(row), flush=True)
     if not rows:
-        if waiting := held(saved, "sequence"):
+        if held(saved, "sequence"):
             # Every size left is held until the memory it needs is free again
             # (record_capacity_stop): a wait, not something this model cannot
             # do. As a ValueError it was kept as the model's capability error,
             # and the same one on the next try marked it unsupported for good.
-            need = min(h["needed_bytes"] for h in waiting)
-            raise RuntimeError(
-                f"measuring waits for {need / 1e9:.1f} GB of free memory"
-            )
+            raise waiting_for_memory(saved)
         raise ValueError("max_sequence cannot fit this tokenizer's prompts")
     measure_teachers(
         policy, store, saved, backend, platform, baseline, target, pool, teacher_target
@@ -854,6 +870,11 @@ def _measure(config, root, lengths):
 
 def held(saved, kind):
     return [h for h in saved.get("held", []) if h.get("kind") == kind]
+
+
+def waiting_for_memory(saved):
+    need = min(h["needed_bytes"] for h in held(saved, "sequence"))
+    return RuntimeError(f"measuring waits for {need / 1e9:.1f} GB of free memory")
 
 
 def next_teacher(saved, teacher_target):
