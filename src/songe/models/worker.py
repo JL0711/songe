@@ -50,6 +50,29 @@ SHARD_BYTES = 1 << 30
 CHUNK_ROWS = 4096
 
 
+# Windows keeps a memory-mapped file's pages in the reading process's working set.
+WINDOWS = sys.platform == "win32"
+
+
+def release_pages(view):
+    """Take a converted tensor's source pages out of this process's working set.
+
+    On Windows the pages of a memory-mapped file that were read stay in the
+    working set, where they count as used memory until the system trims them.
+    Reading a 7.5 GB GGUF this way took the available memory the guard watches
+    to its margin, and the conversion was stopped. VirtualUnlock on pages that
+    are not locked takes them out of the working set and onto the standby list,
+    which counts as available. Their contents are unchanged, and a later touch
+    reads them back."""
+    if not WINDOWS or not getattr(view, "nbytes", 0):
+        return
+    import ctypes
+
+    unlock = ctypes.windll.kernel32.VirtualUnlock
+    unlock.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    unlock(ctypes.c_void_p(view.ctypes.data), ctypes.c_size_t(view.nbytes))
+
+
 def dense_by_tensor(source, destination, shard_bytes=SHARD_BYTES):
     """Write the GGUF's weights as bf16 safetensors, one tensor at a time.
 
@@ -143,6 +166,7 @@ def dense_by_tensor(source, destination, shard_bytes=SHARD_BYTES):
             torch.bfloat16
         )
         del weights
+        release_pages(data)
         if value.shape != state[name].shape:
             raise ValueError(
                 f"GGUF tensor {tensor.name} has shape {tuple(value.shape)}; "
