@@ -10,13 +10,13 @@ from songe.artifacts import worker  # noqa: E402
 from tests.crossplatform_helpers import tiny_model  # noqa: E402
 
 
-def bf16_base(path, family):
+def bf16_base(path, family, **save):
     """What a Deep Dream trains on: a bf16 checkpoint (converted from GGUF)."""
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     source = tiny_model(path.with_name(path.name + "-f32"), family)
     AutoModelForCausalLM.from_pretrained(source, dtype=torch.bfloat16).save_pretrained(
-        path
+        path, **save
     )
     AutoTokenizer.from_pretrained(source).save_pretrained(path)
     return path
@@ -119,6 +119,50 @@ def test_the_worker_merges_and_keeps_the_tokenizer(tmp_path):
 def test_another_lora_variant_keeps_peft_merge(tmp_path):
     base = bf16_base(tmp_path / "base", "llama")
     adapter = trained_adapter(base, tmp_path / "adapter", use_dora=True)
+
+    assert not worker.merge_by_tensor(base, adapter, tmp_path / "per-weight")
+    assert not (tmp_path / "per-weight").exists()
+
+
+@pytest.mark.parametrize("layout", ["model.safetensors", "index", "both"])
+def test_only_the_files_from_pretrained_reads_are_merged(tmp_path, layout):
+    """Mistral's repos ship consolidated.safetensors, the same weights under
+    Mistral's names, beside the model's own files; the peft merge leaves it out."""
+    from safetensors.torch import save_file
+
+    sharded = {} if layout == "model.safetensors" else {"max_shard_size": 4096}
+    base = bf16_base(tmp_path / "base", "llama", **sharded)
+    assert (base / "model.safetensors.index.json").is_file() == bool(sharded)
+    own = weights(base)
+    save_file(
+        {"consolidated." + name: tensor for name, tensor in own.items()},
+        str(base / "consolidated.safetensors"),
+        metadata={"format": "pt"},
+    )
+    if layout == "both":
+        # Beside the shards and their index, with other values: from_pretrained
+        # reads model.safetensors first.
+        save_file(
+            {name: tensor + 1 for name, tensor in own.items()},
+            str(base / "model.safetensors"),
+            metadata={"format": "pt"},
+        )
+    adapter = trained_adapter(base, tmp_path / "adapter")
+    expected, actual = tmp_path / "peft", tmp_path / "per-weight"
+    peft_merge(base, adapter, expected)
+
+    assert worker.merge_by_tensor(base, adapter, actual)
+
+    reference, merged = weights(expected), weights(actual)
+    assert merged.keys() == reference.keys()
+    for name, tensor in reference.items():
+        assert torch.equal(merged[name], tensor), name
+
+
+def test_a_base_without_model_safetensors_or_an_index_keeps_peft_merge(tmp_path):
+    base = bf16_base(tmp_path / "base", "llama")
+    adapter = trained_adapter(base, tmp_path / "adapter")
+    (base / "model.safetensors").rename(base / "consolidated.safetensors")
 
     assert not worker.merge_by_tensor(base, adapter, tmp_path / "per-weight")
     assert not (tmp_path / "per-weight").exists()

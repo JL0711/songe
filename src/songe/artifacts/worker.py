@@ -20,6 +20,22 @@ UNPLAIN = (
 )
 
 
+def weight_files(base):
+    """The files from_pretrained reads a local base's weights from:
+    model.safetensors, else the ones model.safetensors.index.json names, in
+    the order transformers looks for them. Other safetensors beside them are
+    not the model's: Mistral's repos, for one, ship consolidated.safetensors,
+    the same weights under Mistral's own names. Empty when neither is there."""
+    single = base / "model.safetensors"
+    if single.is_file():
+        return [single]
+    index = base / "model.safetensors.index.json"
+    if not index.is_file():
+        return []
+    weight_map = json.loads(index.read_text(encoding="utf-8"))["weight_map"]
+    return [base / name for name in sorted(set(weight_map.values()))]
+
+
 def merge_by_tensor(base, adapter, destination, shard_bytes=SHARD_BYTES):
     """Merge a plain LoRA into a bf16 base one weight at a time.
 
@@ -27,8 +43,9 @@ def merge_by_tensor(base, adapter, destination, shard_bytes=SHARD_BYTES):
     layers: the float32 B @ A times the scaling, cast to bf16 and added. It
     needs one shard and one weight, not the whole base in memory (a 4B's
     export was most of a measured 13.6 GB, live). Returns False, having
-    written nothing, for anything else: another LoRA variant, a base not
-    stored in bf16, or an adapter weight the base does not have."""
+    written nothing, for anything else: another LoRA variant, a base with
+    neither model.safetensors nor its index, a base not stored in bf16, or
+    an adapter weight the base does not have."""
     import math
 
     import torch
@@ -53,7 +70,9 @@ def merge_by_tensor(base, adapter, destination, shard_bytes=SHARD_BYTES):
         if prefix or part not in {"A.weight", "B.weight"} or value.ndim != 2:
             return False
         factors.setdefault(module + ".weight", {})[part[0]] = value
-    files = sorted(base.glob("*.safetensors"))
+    files = weight_files(base)
+    if not files:
+        return False
     shapes = {}
     for file in files:
         with safe_open(str(file), "pt") as handle:
