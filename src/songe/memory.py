@@ -1079,10 +1079,11 @@ def guarded_run(
         if hasattr(platform, "process_bytes")
         else 0
     )
-    if interpreter_bytes and STARTED_BYTES:
+    if child_bytes is None and interpreter_bytes and STARTED_BYTES:
         # Not what this process holds now: measuring holds the model it
         # trains by the time it exports, and counting that in asked room
-        # for a second copy before every export started.
+        # for a second copy before every export started. A size the caller
+        # gives is the child's own and stands as given.
         interpreter_bytes = min(interpreter_bytes, STARTED_BYTES)
     memory = capture_baseline(
         platform,

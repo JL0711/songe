@@ -188,6 +188,9 @@ def test_a_conversion_child_is_sized_by_its_caller_not_as_a_copy_of_it(monkeypat
         raise Stop
 
     monkeypatch.setattr(memory, "capture_baseline", baseline)
+    # No reading of this interpreter at its start: without a size given, the
+    # child is taken to be as large as its caller.
+    monkeypatch.setattr(memory, "STARTED_BYTES", None)
     parent = SimpleNamespace(process_bytes=lambda pid: 69 * 10**9)
     for child, expected in ((None, 69 * 10**9), (3 * 10**9, 3 * 10**9)):
         with pytest.raises(Stop):

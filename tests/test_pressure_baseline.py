@@ -111,6 +111,11 @@ def test_a_child_is_not_asked_room_for_the_model_its_parent_holds(monkeypatch):
     p.process_bytes = lambda pid: 10 * gb
     with pytest.raises(memory.MemoryPressure):
         memory.guarded_run(["export"], platform=p)
+    # A size the caller gives is the child's own (#371): not lowered to it.
+    p = platform(Memory(24 * gb, 2 * gb, "normal"))
+    p.process_bytes = lambda pid: 10 * gb
+    with pytest.raises(memory.MemoryPressure):
+        memory.guarded_run(["export"], platform=p, child_bytes=3 * gb)
 
 
 def run_guard(
