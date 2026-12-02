@@ -177,10 +177,20 @@ def checks(record, config, finished):
                 row["passed"] = record["heldout_change"] > (record.get("noise_margin") or 0)
             if record.get("judged"):
                 # Judged gate: what decided is better / worse / same on what
-                # each version wrote; the KL above is a diagnostic.
+                # each version wrote; the KL above is a diagnostic. Passed as
+                # the gate decides: moments judged as served adopt a version
+                # that won more than it lost and is not clearly worse, with
+                # no resampled margin (live: 3 better, 2 worse, 19 same was
+                # adopted while this row said it failed).
+                from .sleep.gate import judged_reason
+
                 improved = record.get("improved") or {}
-                row.update(unit="judged", judged=improved,
-                           passed=improved.get("count", 0) > improved.get("worse", 0) and bool(row.get("passed")))
+                reason = judged_reason(
+                    record["judged"],
+                    record.get("heldout_change") or 0,
+                    record.get("noise_margin") or 0,
+                )
+                row.update(unit="judged", judged=improved, passed=reason is None)
         elif key in ("general", "drift"):
             if key != not_broken:
                 continue  # only the "not broken" measure that decided is shown

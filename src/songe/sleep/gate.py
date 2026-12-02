@@ -210,8 +210,9 @@ def choose_scale(
             confidence=confidence,
         )
         evaluations[str(scale)] = verdict.dict() | {
-            # The judged moments (sleep/judged.py), for the report.
-            "judged": [{k: r[k] for k in ("id", "conversation", *JUDGED) if k in r}
+            # The judged moments (sleep/judged.py), for the report; "served"
+            # says which rule decided on them (judged_reason).
+            "judged": [{k: r[k] for k in ("id", "conversation", *JUDGED, "served") if k in r}
                        for r in after if r.get("outcome")],
         }
         if verdict.accepted:

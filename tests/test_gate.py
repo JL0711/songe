@@ -185,3 +185,18 @@ def test_as_served_adopts_only_when_not_clearly_worse_and_more_won_than_lost(
         assert judged_check(after).reason == reason
     else:
         assert judged_check(after) is None
+
+
+def test_a_strength_keeps_which_rule_judged_its_moments():
+    """The record's judged moments say they were judged as served, so the
+    report can tell which rule adopted the version (live c-0001, Windows:
+    3 better, 2 worse, 19 same; the dashboard said the check failed)."""
+    from songe.sleep.gate import choose_scale
+
+    after = served_rows(3, 2, 19, learned=0)
+    before = [r | {"outcome": None} for r in after]
+    scale, verdict, evaluations = choose_scale(
+        lambda scale: after, before, (1.0,), min_heldout=12, drift_limit=0.05,
+        discard=lambda scale: None)
+    assert scale == 1.0 and verdict.accepted
+    assert all(r["served"] is True for r in evaluations["1.0"]["judged"])

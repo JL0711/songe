@@ -1097,6 +1097,37 @@ def test_the_not_broken_row_uses_the_measure_the_candidate_was_checked_on(config
     assert rows["health"]["passed"] is None and rows["health"]["text"] == "not_reached"
 
 
+def test_a_version_the_served_rule_adopted_shows_its_held_out_check_passed(config):
+    """Live (Windows, qwen3:4b, c-0001): judged as served, the candidate was
+    better on 3 moments, worse on 2 and the same on 19, and the gate adopted
+    it ("Held-out improvement passed all checks"). This row said passed:
+    false: it also asked the resampled margin (0.042 against 0.167), which
+    the served rule does not."""
+    from songe.cycle import checks
+
+    def moments(**served):
+        outcomes = ["win"] * 3 + ["loss"] * 2 + ["tie"] * 19
+        return [{"id": str(i), "conversation": f"c{i}", "outcome": o, **served}
+                for i, o in enumerate(outcomes)]
+
+    record = {
+        "gate_values": {"before-k": {"held_out": 0.5, "general": 0.0, "drift": None, "count": 24, "drift_count": 0},
+                        "scale-1.0-k": {"held_out": 0.45, "general": 0.023, "drift": None, "count": 24, "drift_count": 0}},
+        "scale_evaluations": {"1.0": {"accepted": True, "reason": "Held-out improvement passed all checks"}},
+        "wake_scale": 1.0,
+        "heldout_change": 0.0417,
+        "noise_margin": 0.1667,
+        "improved": {"count": 3, "worse": 2, "same": 19, "checked": 24, "available": 24},
+        "judged": moments(served=True),
+    }
+    rows = {r["key"]: r for r in checks(record, config, True)}
+    assert rows["held_out"]["passed"] is True
+    # Moments judged without the notes still need the margin, as in the gate.
+    record["judged"] = moments()
+    rows = {r["key"]: r for r in checks(record, config, True)}
+    assert rows["held_out"]["passed"] is False
+
+
 def test_check_values_come_from_a_strength_that_has_them(config):
     """Live c-0003: resumed after a cancel, only full strength kept its
     values; the row looked up half strength and read "not measured"."""
