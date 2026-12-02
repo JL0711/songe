@@ -973,11 +973,31 @@ def measure_teachers(
         print(json.dumps(row), flush=True)
 
 
+def release_cached_device_memory():
+    """Give the accelerator back the blocks this process's PyTorch allocator
+    keeps but no longer uses. The card counts them as used, so a phase's
+    measured extra was refused room this process held for nothing: live
+    (Windows, RTX 5070 Ti 12 GB, qwen3:4b) the check found 5.36 GB free
+    against 6.03 GB for its fused evaluation, and a fresh worker at the same
+    step a minute later held 4.9 GB of the card instead of 6.8 and went on."""
+    torch = sys.modules.get("torch")  # not imported here only to ask
+    if torch is None:
+        return
+    for kind in ("cuda", "xpu"):
+        try:
+            accelerator = getattr(torch, kind)
+            if accelerator.is_initialized():
+                accelerator.empty_cache()
+        except Exception:  # noqa: BLE001 - nothing given back; the admission decides
+            pass
+
+
 def admit_phase(config, store, platform, phase):
     """Reserve the measured *additional* resources while the trunk is resident."""
     from ..memory import admit
     from .sizing import cost_model, predict
 
+    release_cached_device_memory()
     rows = (store.get("calibration") or {}).get("rows", [])
     phases = [
         r | r["phase_peaks"][phase] for r in rows if phase in r.get("phase_peaks", {})
