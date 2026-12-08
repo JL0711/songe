@@ -411,7 +411,7 @@ def outcome(backend, step, before, after, store=None, asked=None, ask=None):
         # Still thinking at the limit (write): there is no reply to judge.
         return ("tie", "unclear") if store is None else ("tie", "unclear", {})
     was, now = does(backend, step, before), does(backend, step, after)
-    local = decided(was, now)
+    local = decided(was, now, before, after)
     if store is None:
         return local
     if isinstance(asked, str):
@@ -432,14 +432,21 @@ def outcome(backend, step, before, after, store=None, asked=None, ask=None):
             return (*local, {"judge": "local", "cloud_unavailable": exc.reason})
     if cloud_was is None or cloud_now is None:
         return (*local, {"judge": "local", "cloud_unavailable": "a cloud verdict couldn't be read"})
-    return (*decided(cloud_was, cloud_now), {"judge": "cloud", "local": local[0]})
+    return (*decided(cloud_was, cloud_now, before, after), {"judge": "cloud", "local": local[0]})
 
 
-def decided(was, now):
-    """win / loss / tie from the two answers' verdicts."""
+def decided(was, now, before, after):
+    """win / loss / tie from the two answers' verdicts.
+
+    Dropping the tool call the version in use makes is never a win. Each
+    answer is judged alone, and a tool call is not the reply yet: a rule about
+    the reply (its language, its length) reads as unmet by the version still
+    looking and met by one that answered from memory instead."""
     if was is None or now is None:
         return "tie", "unclear"
     if now and not was:
+        if before["tool_calls"] and not after["tool_calls"]:
+            return "tie", "no_call"
         return "win", "judge"
     if was and not now:
         return "loss", "judge"

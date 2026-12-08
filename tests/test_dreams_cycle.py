@@ -1643,3 +1643,16 @@ def test_an_answer_still_thinking_at_its_limit_is_written_again_with_room(monkey
     assert cut["cut"] is True
     assert judged.outcome(None, step, cut, got) == ("tie", "unclear")
 
+
+def test_answering_without_the_tool_the_version_in_use_calls_is_not_a_win():
+    """Live run: both wins of an adopted version were it answering from memory
+    where the version in use searched the code first; the feedback was about
+    the reply's language and length, which a tool call cannot meet."""
+    from songe.sleep.judged import decided
+
+    looks = {"text": "", "tool_calls": [{"name": "search_code", "arguments": {"query": "cache"}}]}
+    replies = {"text": "- a\n- b", "tool_calls": []}
+    assert decided(False, True, looks, replies) == ("tie", "no_call")
+    assert decided(False, True, replies, looks) == ("win", "judge")
+    assert decided(False, True, looks, looks) == ("win", "judge")
+    assert decided(True, False, looks, replies) == ("loss", "judge")
