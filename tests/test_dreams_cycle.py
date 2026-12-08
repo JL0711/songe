@@ -1669,3 +1669,55 @@ def test_answering_without_the_tool_the_version_in_use_calls_is_not_a_win():
     assert decided(False, True, replies, looks) == ("win", "judge")
     assert decided(False, True, looks, looks) == ("win", "judge")
     assert decided(True, False, looks, replies) == ("loss", "judge")
+    # Unless the feedback itself asked for no tools.
+    assert decided(False, True, looks, replies, lambda: True) == ("win", "judge")
+
+
+@pytest.mark.parametrize("guide, asked", [
+    ("别运行命令，直接答。", True),
+    ("Don’t search the code, just explain.", True),
+    ("回答最多三条要点。", False),
+    ("看完文件再回答。", False),
+    ("Two bullets, no more.", False),
+])
+def test_only_feedback_against_an_action_is_asked_about_tools(monkeypatch, guide, asked):
+    from contextlib import nullcontext
+
+    from songe.sleep import judged
+
+    monkeypatch.setattr(judged, "ask", lambda backend, prompt, prefill: prefill + 'yes"}')
+    backend = SimpleNamespace(base=nullcontext)
+    assert judged.asks_no_tools(backend, {"id": "s", "context": [], "lesson": guide}) is asked
+
+
+def test_dropping_a_tool_call_wins_when_the_feedback_asks_for_that(monkeypatch):
+    """The feedback is asked about only when a win would rest on dropping the
+    call, and the base weights say."""
+    from contextlib import nullcontext
+
+    from songe.sleep import judged
+
+    monkeypatch.setattr(judged, "does", lambda backend, step, answer: not answer["tool_calls"])
+    asked = []
+
+    def reply(backend, prompt, prefill=judged.PREFILL):
+        asked.append((prompt, prefill))
+        return prefill + ('yes"}' if "no commands" in prompt else 'no"}')
+
+    monkeypatch.setattr(judged, "ask", reply)
+
+    class Backend:
+        base = staticmethod(nullcontext)
+
+    looks = {"text": "", "tool_calls": [{"name": "run_command", "arguments": {"command": "ls"}}]}
+    replies = {"text": "The tests live in tests/.", "tool_calls": []}
+    tell = {"id": "s0", "context": [], "lesson": "Answer from what you know: no commands."}
+    assert judged.outcome(Backend(), tell, looks, replies) == ("win", "judge")
+    assert asked[-1][1] == judged.NO_TOOLS_PREFILL and "no commands" in asked[-1][0]
+    form = {"id": "s1", "context": [], "lesson": "Reply in at most three bullets."}
+    assert judged.outcome(Backend(), form, looks, replies) == ("tie", "no_call")
+    assert len(asked) == 1  # a rule about the reply alone is not asked about
+    # Nothing to ask when the call is not what decides it.
+    asked.clear()
+    assert judged.outcome(Backend(), form, replies, looks) == ("loss", "judge")
+    assert not asked

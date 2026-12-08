@@ -30,6 +30,7 @@ diagnostic: it scored the original model's text, not the candidate's.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import logging
 import re
@@ -59,6 +60,17 @@ The agent's answer now:
 {answer}
 
 Does this answer do what the feedback asks? Judge only that, not whether the answer is long, complete or helpful. Reply as JSON: {{"follows": "yes"}} or {{"follows": "no"}}."""
+
+NO_TOOLS = """A user gave a coding agent this feedback:
+{guide}
+
+Does the feedback tell the agent to stop acting with tools: not to run commands, not to search the code, not to read or change files, or to answer without looking anything up? A rule about the reply itself, such as its language, length, format or tone, is no. A rule about which command or package to use is no. Reply as JSON: {{"no_tools": "yes"}} or {{"no_tools": "no"}}."""
+# NO_TOOLS is asked only of feedback that says not to, and names tools or an action with them.
+SAYS_NOT = re.compile(r"(?i)\b(don['’]?t|do not|no|not|never|without|stop|avoid)\b|别|不|勿|无需|禁止")
+ACTIONS = re.compile(
+    r"(?i)\b(run\w*|execut\w*|command\w*|search\w*|grep|read\w*|open\w*|look\w*|tools?|call\w*|files?|code\w*"
+    r"|check\w*|terminal|shell|browse\w*)\b|运行|执行|命令|搜|查|读|看|打开|工具|调用|文件|代码|跑|终端|动"
+)
 
 
 def shown(a, limit=1500):
@@ -194,9 +206,10 @@ def answers(backend, journal, steps, name, check, kept_as=None, notes=""):
 
 
 PREFILL = '{"follows": "'
+NO_TOOLS_PREFILL = '{"no_tools": "'
 
 
-def ask(backend, prompt):
+def ask(backend, prompt, prefill=PREFILL):
     """The judge's reply as JSON text. Its answer is begun for it
     ('{"follows": "'), so only the letter is left to write, and thinking is
     switched off where the template has the switch (live: replies the
@@ -204,11 +217,26 @@ def ask(backend, prompt):
     tok = backend.tokenizer
     ids = render(tok, [{"role": "user", "content": prompt}], None, enable_thinking=False)
     try:
-        start = list(tok.encode(PREFILL, add_special_tokens=False))
+        start = list(tok.encode(prefill, add_special_tokens=False))
     except Exception:  # noqa: BLE001 - a tokenizer without this form: no prefill
         start = []
     _, text, _ = backend.sample(list(ids) + start if start else ids, deterministic=True, max_tokens=JUDGE_TOKENS)
-    return (PREFILL + text) if start else text
+    return (prefill + text) if start else text
+
+
+def asks_no_tools(backend, step):
+    """Whether the feedback at this moment itself asks for no tool use, so an
+    answer that drops the call does what was asked. The original base weights
+    are asked, and only about feedback that says not to and names tools or an
+    action with them: alone, they read "three bullet points at most" as no
+    tools, and "read the file, then answer" (live, a 4B). A reply that cannot
+    be read is a no."""
+    guide = guide_of(step)
+    if not (SAYS_NOT.search(guide) and ACTIONS.search(guide)):
+        return False
+    with backend.base():
+        text = ask(backend, NO_TOOLS.format(guide=guide), NO_TOOLS_PREFILL)
+    return bool(re.search(r'"no_tools"\s*:\s*"\s*yes(?![a-z])', visible(text or ""), re.I))
 
 
 def does(backend, step, answer):
@@ -413,7 +441,8 @@ def outcome(backend, step, before, after, store=None, asked=None, ask=None):
     if identical(before, after):
         return ("tie", "same") if store is None else ("tie", "same", {})
     was, now = does(backend, step, before), does(backend, step, after)
-    local = decided(was, now, before, after)
+    no_tools = functools.cache(lambda: asks_no_tools(backend, step))  # asked only if needed
+    local = decided(was, now, before, after, no_tools)
     if store is None:
         return local
     if isinstance(asked, str):
@@ -434,20 +463,21 @@ def outcome(backend, step, before, after, store=None, asked=None, ask=None):
             return (*local, {"judge": "local", "cloud_unavailable": exc.reason})
     if cloud_was is None or cloud_now is None:
         return (*local, {"judge": "local", "cloud_unavailable": "a cloud verdict couldn't be read"})
-    return (*decided(cloud_was, cloud_now, before, after), {"judge": "cloud", "local": local[0]})
+    return (*decided(cloud_was, cloud_now, before, after, no_tools), {"judge": "cloud", "local": local[0]})
 
 
-def decided(was, now, before, after):
+def decided(was, now, before, after, no_tools=lambda: False):
     """win / loss / tie from the two answers' verdicts.
 
-    Dropping the tool call the version in use makes is never a win. Each
-    answer is judged alone, and a tool call is not the reply yet: a rule about
-    the reply (its language, its length) reads as unmet by the version still
-    looking and met by one that answered from memory instead."""
+    Dropping the tool call the version in use makes is a win only when the
+    feedback asks for that (no_tools). Each answer is judged alone, and a tool
+    call is not the reply yet: a rule about the reply (its language, its
+    length) reads as unmet by the version still looking and met by one that
+    answered from memory instead."""
     if was is None or now is None:
         return "tie", "unclear"
     if now and not was:
-        if before["tool_calls"] and not after["tool_calls"]:
+        if before["tool_calls"] and not after["tool_calls"] and not no_tools():
             return "tie", "no_call"
         return "win", "judge"
     if was and not now:
