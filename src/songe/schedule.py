@@ -875,6 +875,17 @@ class Scheduler:
             - (time.time() - empty["at"]),
         )
 
+    def cards_free(self):
+        """Free memory of each card the guard watches, in its order; [] when
+        it cannot be read."""
+        from .memory import TrainingPlatform
+
+        try:
+            sample = snapshot(TrainingPlatform(self.platform, self.config))
+        except (OSError, ValueError):
+            return []
+        return [card.memory_free for card in getattr(sample, "vram", ())]
+
     async def finish(self):
         await self.process.wait()
         # Errors back off and retry forever; memory stops and interruptions
@@ -926,7 +937,11 @@ class Scheduler:
             if not self.calibrating and not self.exporting:
                 from .sleep.sizing import learn_peak
 
-                if learn_peak(self.store, self.store.get("last_memory_stop")):
+                # The stopped worker is gone, so its memory is back: what the
+                # cards still lack now is another program's (learn_peak).
+                await asyncio.sleep(1)
+                free = await asyncio.to_thread(self.cards_free)
+                if learn_peak(self.store, self.store.get("last_memory_stop"), free):
                     self.store.event(
                         "stop",
                         "used more memory than measured · next run is sized for it",

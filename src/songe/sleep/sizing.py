@@ -212,8 +212,15 @@ def corrected(calibration):
     }
 
 
-def learn_peak(store, stop):
-    """Raise the correction after a slice outgrew its prediction."""
+def learn_peak(store, stop, free_after=()):
+    """Raise the correction after a slice outgrew its prediction.
+
+    A card's usage is read as the fall in its free memory, which counts other
+    programs too. free_after: each watched card's free memory once the stopped
+    slice is gone. What came back then was the slice's; what is still missing
+    is another program's (one started mid-check) and is not learned: the
+    correction only rises, and one raised by that kept every later slice from
+    starting."""
     reason = (stop or {}).get("stop_reason") or {}
     # After the grace period the first alarm is kept as observed["trigger"].
     trigger = (
@@ -226,11 +233,17 @@ def learn_peak(store, stop):
         predicted = prediction.get("peak_bytes")
     elif trigger.get("rule") == "device_prediction_exceeded":
         key = "device_peak_correction"
-        observed = max(
-            (d.get("used_bytes") or 0 for d in prediction.get("devices") or []),
-            default=0,
-        )
+        used = []
+        for i, card in enumerate(prediction.get("devices") or []):
+            seen = card.get("used_bytes") or 0
+            if i < len(free_after):
+                came_back = free_after[i] - (card.get("available_bytes") or 0)
+                seen = min(seen, max(0, came_back))
+            used.append(seen)
+        observed = max(used, default=0)
         predicted = prediction.get("device_peak_bytes")
+        if predicted and observed <= predicted:
+            return None  # the slice stayed within its prediction
     else:
         return None
     if not observed or not predicted:

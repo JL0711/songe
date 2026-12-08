@@ -905,6 +905,31 @@ def test_a_slice_that_outgrew_its_gpu_prediction_resizes_the_next(config, store)
     assert store.get("calibration").get("peak_correction") is None
 
 
+def test_gpu_memory_another_program_took_is_not_learned(config, store):
+    """Live: another program started during the check, its memory was counted as
+    the slice's, and the correction it raised kept later slices from starting."""
+    from songe.sleep.sizing import learn_peak
+
+    stop = {
+        "stop_reason": {
+            "rule": "device_prediction_exceeded",
+            "prediction": {
+                "device_peak_bytes": 5_000,
+                "devices": [{"used_bytes": 11_000, "available_bytes": 600}],
+            },
+        }
+    }
+    store.set("calibration", {"rows": []})
+    # The card had lost 11 000; only 4 000 came back when the slice stopped.
+    assert learn_peak(store, stop, [4_600]) is None
+    assert "device_peak_correction" not in store.get("calibration")
+    # The slice's own overrun is learned, and only that part: 8 000 came back.
+    assert learn_peak(store, stop, [8_600]) == 1.76
+    # Free memory unknown afterwards: the whole fall, as before.
+    store.set("calibration", {"rows": []})
+    assert learn_peak(store, stop) == 2.42
+
+
 def test_a_held_size_is_retried_at_most_twice(store, monkeypatch):
     """Live run: a held 0.8B size was retried every time memory freed and
     stopped again, so training never started."""
