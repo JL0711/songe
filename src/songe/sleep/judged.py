@@ -40,7 +40,8 @@ from .gate import JUDGED
 from .prompts import paired_prompts, render
 
 ANSWER_TOKENS = 384   # each version's answer: long enough for a tool call
-JUDGE_TOKENS = 48     # {"follows": "yes"}, with room for a short preamble
+REASONING_ROOM = 2048  # more for one still thinking then (the room practice/checks.py gives)
+JUDGE_TOKENS = 48    # {"follows": "yes"}, with room for a short preamble
 PER_UNIT = 3          # moments per conversation or lesson (its last ones)
 MOMENTS = 24          # moments per Dream at most
 UNRELATED = 8         # confirmed successes answered again, one per conversation
@@ -139,14 +140,32 @@ def request_of(step):
 
 def write(backend, step, max_tokens=ANSWER_TOKENS, notes=""):
     """The loaded version's own answer at this moment (deterministic).
-    notes: the lessons block it is served with, put where the proxy puts it."""
+    notes: the lessons block it is served with, put where the proxy puts it.
+
+    A model that reasons first can spend all of max_tokens thinking and never
+    reach its reply, and the judge then reads half a thought. Such an answer
+    is written again with REASONING_ROOM more; one still thinking after that
+    is marked cut, and no verdict is given on it."""
     if notes:
         from ..proxy import with_lessons
 
         step = step | {"context": with_lessons(step.get("context") or [], notes)}
     student, _ = paired_prompts(backend.tokenizer, step, backend.config)
-    y, text, _ = backend.sample(student, deterministic=True, max_tokens=max_tokens)
-    return {"tokens": list(y), **answer(text, backend.tokenizer, step.get("tools"))}
+    for limit in (max_tokens, max_tokens + REASONING_ROOM):
+        y, text, _ = backend.sample(student, deterministic=True, max_tokens=limit)
+        cut = len(y) >= limit and thinking(backend.tokenizer, student, text)
+        if not cut:
+            break
+    found = {"tokens": list(y), **answer(text, backend.tokenizer, step.get("tools"))}
+    return found | {"cut": True} if cut else found
+
+
+def thinking(tokenizer, prompt, text):
+    """Whether this answer is still inside its reasoning: a <think> opened, by
+    the template at the end of the prompt or by the answer, and not closed."""
+    if "</think>" in text:
+        return False
+    return "<think>" in text or tokenizer.decode(list(prompt[-8:])).rstrip().endswith("<think>")
 
 
 def answers(backend, journal, steps, name, check, kept_as=None, notes=""):
@@ -162,7 +181,8 @@ def answers(backend, journal, steps, name, check, kept_as=None, notes=""):
         check()
         out[step["id"]] = journal.unit(
             "-".join(["judged", name, *served, step["id"]]),
-            lambda step=step: kept(kept_as, f"answer{ANSWER_TOKENS}", [step["id"], revision_id(step), *served],
+            lambda step=step: kept(kept_as, f"answer{ANSWER_TOKENS}+{REASONING_ROOM}",
+                                   [step["id"], revision_id(step), *served],
                                    lambda: write(backend, step, notes=notes)),
         )
     return out
@@ -387,6 +407,9 @@ def outcome(backend, step, before, after, store=None, asked=None, ask=None):
     info) with one."""
     if identical(before, after):
         return ("tie", "same") if store is None else ("tie", "same", {})
+    if before.get("cut") or after.get("cut"):
+        # Still thinking at the limit (write): there is no reply to judge.
+        return ("tie", "unclear") if store is None else ("tie", "unclear", {})
     was, now = does(backend, step, before), does(backend, step, after)
     local = decided(was, now)
     if store is None:

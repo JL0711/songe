@@ -1604,3 +1604,42 @@ def test_a_deep_dreams_report_says_per_habit_before_and_after_and_why_it_was_ref
     # Drift not measured: no line, nothing made up.
     del record["scale_evaluations"]["1.0"]["general_drift"]
     assert dream_report(record, store, 0.05)["drift"] is None
+
+
+def test_an_answer_still_thinking_at_its_limit_is_written_again_with_room(monkeypatch):
+    """A model that reasons first spent all of ANSWER_TOKENS thinking at every
+    held-out moment, and the judge read half a thought."""
+    from songe.sleep import judged
+
+    monkeypatch.setattr(judged, "paired_prompts", lambda tok, step, config: ([1, 2], None))
+    monkeypatch.setattr(judged, "answer", lambda text, tok, tools: {"text": text, "tool_calls": [], "valid": True})
+    limits = []
+
+    class Tokenizer:
+        def decode(self, ids):
+            return "<|im_start|>assistant\n<think>\n"
+
+    class Fake:
+        tokenizer, config, needs = Tokenizer(), None, 500
+
+        def sample(self, prompt, seed=None, *, deterministic=False, max_tokens=None):
+            limits.append(max_tokens)
+            if max_tokens < self.needs:
+                return list(range(max_tokens)), "The user wants", None
+            return list(range(self.needs)), "The user wants pnpm.</think>\n\nUse pnpm.", None
+
+    step = {"id": "s0", "context": [{"role": "user", "content": "Install zod"}]}
+    backend = Fake()
+    got = judged.write(backend, step)
+    assert limits == [384, 384 + 2048] and "cut" not in got and got["text"].endswith("Use pnpm.")
+    # Finished within the first limit: asked once.
+    limits.clear()
+    backend.needs = 100
+    assert "cut" not in judged.write(backend, step) and limits == [384]
+    # Still thinking after the room: marked, and no verdict is given on it
+    # (no judge is asked: there is no backend to ask).
+    backend.needs = 10_000
+    cut = judged.write(backend, step)
+    assert cut["cut"] is True
+    assert judged.outcome(None, step, cut, got) == ("tie", "unclear")
+
