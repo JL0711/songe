@@ -938,10 +938,14 @@ class Scheduler:
                 from .sleep.sizing import learn_peak
 
                 # The stopped worker is gone, so its memory is back: what the
-                # cards still lack now is another program's (learn_peak).
+                # cards still lack now is another program's (learn_peak). Its
+                # own count counts only if this slice wrote it.
                 await asyncio.sleep(1)
                 free = await asyncio.to_thread(self.cards_free)
-                if learn_peak(self.store, self.store.get("last_memory_stop"), free):
+                share = self.store.get("slice_device_peak") or {}
+                since = getattr(self, "calibration_started", None)
+                own = share.get("bytes") if since and share.get("at", 0) >= since else None
+                if learn_peak(self.store, self.store.get("last_memory_stop"), free, own):
                     self.store.event(
                         "stop",
                         "used more memory than measured · next run is sized for it",

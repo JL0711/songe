@@ -212,7 +212,7 @@ def corrected(calibration):
     }
 
 
-def learn_peak(store, stop, free_after=()):
+def learn_peak(store, stop, free_after=(), own=None):
     """Raise the correction after a slice outgrew its prediction.
 
     A card's usage is read as the fall in its free memory, which counts other
@@ -220,7 +220,9 @@ def learn_peak(store, stop, free_after=()):
     slice is gone. What came back then was the slice's; what is still missing
     is another program's (one started mid-check) and is not learned: the
     correction only rises, and one raised by that kept every later slice from
-    starting."""
+    starting. own: the most the slice held on a card by its own count
+    (measurement.DeviceShare), which still holds when the other program has
+    given its memory back before the slice was gone."""
     reason = (stop or {}).get("stop_reason") or {}
     # After the grace period the first alarm is kept as observed["trigger"].
     trigger = (
@@ -241,6 +243,8 @@ def learn_peak(store, stop, free_after=()):
                 seen = min(seen, max(0, came_back))
             used.append(seen)
         observed = max(used, default=0)
+        if own:
+            observed = min(observed, own)
         predicted = prediction.get("device_peak_bytes")
         if predicted and observed <= predicted:
             return None  # the slice stayed within its prediction

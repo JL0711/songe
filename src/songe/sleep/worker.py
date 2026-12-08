@@ -37,6 +37,7 @@ from ..schedule import (
 from ..schedule import resumable as can_resume
 from ..steps import digest, revision_id
 from ..storage import private_dir, write_json
+from .measurement import DeviceShare
 
 # Tokens per no-gradient pass in the gate (see TorchBackend.read_chunk).
 GATE_READ_CHUNK = 4096
@@ -239,6 +240,8 @@ def run(
     power_platform = current()
     next_power_check = 0
     generation = store.get("candidate_generation")
+    # Before this slice uses a card (sizing.learn_peak).
+    share = DeviceShare(power_platform, config, store)
 
     def stop(*_):
         nonlocal interrupted, interrupted_by
@@ -268,6 +271,7 @@ def run(
         # Sample at guard cadence, rather than spawning OS probes per token.
         if now >= next_power_check:
             next_power_check = now + config.guard_max_interval
+            share.sample()
             if power_status(power_platform).constrained():
                 interrupted_by = "battery low"
                 raise Interrupted(interrupted_by)
@@ -1618,6 +1622,7 @@ def run(
 
         from .cleanup import collect_work
 
+        share.sample()  # the last count of a stopped slice
         try:
             collect_work(store, policy_config)
         except Exception:

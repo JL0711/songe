@@ -930,6 +930,56 @@ def test_gpu_memory_another_program_took_is_not_learned(config, store):
     assert learn_peak(store, stop) == 2.42
 
 
+def test_the_own_count_holds_when_the_other_program_has_left(config, store):
+    from songe.sleep.sizing import learn_peak
+
+    stop = {"stop_reason": {"rule": "device_prediction_exceeded", "prediction": {
+        "device_peak_bytes": 5_000, "devices": [{"used_bytes": 11_000, "available_bytes": 600}]}}}
+    store.set("calibration", {"rows": []})
+    # All 11 000 came back (the other program left too), the slice held 4 200.
+    assert learn_peak(store, stop, [11_600], 4_200) is None
+    assert "device_peak_correction" not in store.get("calibration")
+    # Its own overrun is learned, and only that: 8 000 held.
+    assert learn_peak(store, stop, [11_600], 8_000) == 1.76
+
+
+def test_a_slice_counts_what_it_holds_on_the_card_itself(config, store, monkeypatch):
+    """Torch's reserve, and beside it the smallest gap seen between the card's
+    fall and that reserve: another program only widens the gap."""
+    import sys
+
+    from songe.sleep import measurement
+
+    free, reserved = [10_000], {"now": 0, "peak": 0}
+    monkeypatch.setattr(measurement, "TrainingPlatform", lambda platform, config: platform)
+    monkeypatch.setattr(
+        measurement, "snapshot",
+        lambda platform: SimpleNamespace(vram=[SimpleNamespace(memory_free=free[0])]),
+    )
+    cuda = SimpleNamespace(
+        is_available=lambda: True, is_initialized=lambda: True, device_count=lambda: 1,
+        memory_reserved=lambda d: reserved["now"], max_memory_reserved=lambda d: reserved["peak"],
+    )
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(cuda=cuda))
+    share = measurement.DeviceShare(None, config, store)  # 10 000 free, nothing of ours yet
+    share.sample()
+    assert share.peak() is None
+    reserved.update(now=3_000, peak=3_000)
+    free[0] = 6_500  # ours: 3 000 reserved and 500 beside it
+    share.sample()
+    assert share.peak() == 3_500
+    free[0] = 2_000  # another program takes 4 500; ours grew to a peak of 4 000
+    reserved.update(now=3_200, peak=4_000)
+    share.sample()
+    assert share.peak() == 4_500
+    assert store.get("slice_device_peak")["bytes"] == 4_500
+    # Without torch's card in use nothing is claimed, and nothing fails.
+    monkeypatch.setitem(sys.modules, "torch", None)
+    other = measurement.DeviceShare(None, config, store)
+    other.sample()
+    assert other.peak() is None
+
+
 def test_a_held_size_is_retried_at_most_twice(store, monkeypatch):
     """Live run: a held 0.8B size was retried every time memory freed and
     stopped again, so training never started."""

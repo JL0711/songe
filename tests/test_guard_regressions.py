@@ -479,6 +479,37 @@ async def test_scheduler_persists_stop_after_final_child_write(
     assert scheduler.memory_stop_sample is None
 
 
+@pytest.mark.parametrize("written, learned", [(1001.0, None), (999.0, 2.42)])
+async def test_a_stop_is_learned_up_to_what_the_slice_itself_held(config, store, written, learned):
+    """The other program can give its memory back before the stopped slice is
+    gone. Only the slice's own count, written by this slice, keeps it out of
+    the correction then."""
+    from songe.schedule import Scheduler
+
+    config.save(store.root)
+    store.night(None)
+    store.set("calibration", {"rows": []})
+    scheduler = Scheduler(config, store, None)
+    scheduler.calibrating = scheduler.exporting = False
+    scheduler.memory_nights_before = store.nights()
+    scheduler.calibration_started = 1000.0
+    store.set("slice_device_peak", {"at": written, "bytes": 4_200})
+    scheduler.cards_free = lambda: [11_600]  # all of it came back
+    scheduler.memory_stop_sample = memory.stopped_sample(
+        memory.snapshot(platform(Memory(24 * GB, 7 * GB))),
+        "device_prediction_exceeded",
+        prediction={"device_peak_bytes": 5_000,
+                    "devices": [{"used_bytes": 11_000, "available_bytes": 600}]},
+    )
+
+    async def wait():
+        pass
+
+    scheduler.process = SimpleNamespace(wait=wait)
+    await scheduler.finish()
+    assert store.get("calibration").get("device_peak_correction") == learned
+
+
 def test_admission_stop_preserves_previous_night(config, store, monkeypatch):
     from songe.sleep.worker import isolated
 

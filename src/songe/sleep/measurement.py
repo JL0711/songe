@@ -1,10 +1,69 @@
 """Measure host process trees and the selected device across whole phases."""
 
 import os
+import sys
 import threading
+import time
 from contextlib import AbstractContextManager
 
-from ..memory import process_tree_bytes, snapshot
+from ..memory import TrainingPlatform, process_tree_bytes, snapshot
+
+
+class DeviceShare:
+    """What this process holds on a card itself, kept for sizing.learn_peak.
+
+    A card's usage read from outside is the fall in its free memory, which
+    counts other programs too, and what they gave back by the time the
+    process is gone cannot be told apart. Torch's reserve is this process's
+    alone. What it holds beside that (the driver's context, loaded kernels)
+    is the smallest gap seen between the card's fall and the reserve: a
+    program that starts later only widens the gap.
+
+    Watches the cards the guard watches. Made before the first use of a
+    card. Never fails the work it watches.
+    """
+
+    KEY = "slice_device_peak"
+
+    def __init__(self, platform, config, store):
+        self.store = store
+        self.reserved, self.beside, self.saved = 0, None, None
+        try:
+            self.platform = TrainingPlatform(platform, config)
+            self.free = [card.memory_free for card in snapshot(self.platform).vram]
+        except Exception:  # noqa: BLE001 - no reading: nothing is claimed
+            self.platform, self.free = None, []
+
+    def sample(self):
+        try:
+            torch = sys.modules.get("torch")
+            api = next(
+                (a for a in (getattr(torch, k, None) for k in ("cuda", "xpu"))
+                 if a is not None and a.is_available() and a.is_initialized()),
+                None,
+            )
+            if api is None or not self.free:
+                return
+            devices = range(api.device_count())
+            before = max(api.memory_reserved(d) for d in devices)
+            cards = snapshot(self.platform).vram
+            after = max(api.memory_reserved(d) for d in devices)
+            self.reserved = max(self.reserved, *(api.max_memory_reserved(d) for d in devices))
+            # An allocation between the two reads would skew the gap.
+            if before and before == after:
+                pairs = zip(self.free, cards, strict=True)
+                fall = max(max(0, was - card.memory_free) for was, card in pairs)
+                gap = max(0, fall - before)
+                self.beside = gap if self.beside is None else min(self.beside, gap)
+            peak = self.peak()
+            if peak and peak != self.saved:
+                self.store.set(self.KEY, {"at": time.time(), "bytes": peak})
+                self.saved = peak
+        except Exception:  # noqa: BLE001
+            return
+
+    def peak(self):
+        return self.reserved + (self.beside or 0) if self.reserved else None
 
 
 class Meter(AbstractContextManager):
