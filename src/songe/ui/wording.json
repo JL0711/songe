@@ -473,6 +473,7 @@
     "stopped": "At step {step} of {total} · resumes here"
   },
   "train_samples": "{steps} · {practice} practice + {rehearsal} rehearsal",
+  "train_passes": " · {passes} passes",
   "loss_line": "loss {first} → {last} over {steps}",
   "loss_label": "Training loss by step",
   "chip_reworded": "reworded",
