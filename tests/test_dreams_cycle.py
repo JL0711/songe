@@ -1619,11 +1619,20 @@ def test_an_answer_still_thinking_at_its_limit_is_written_again_with_room(monkey
         def decode(self, ids):
             return "<|im_start|>assistant\n<think>\n"
 
+        def encode(self, text, add_special_tokens=True):
+            assert text == judged.CLOSE_THOUGHT and add_special_tokens is False
+            return [99]
+
+    prompts = []
+
     class Fake:
         tokenizer, config, needs = Tokenizer(), None, 500
 
         def sample(self, prompt, seed=None, *, deterministic=False, max_tokens=None):
             limits.append(max_tokens)
+            prompts.append(list(prompt))
+            if prompt[-1] == 99:  # its thought was closed for it
+                return [7, 8], "Use npm.", None
             if max_tokens < self.needs:
                 return list(range(max_tokens)), "The user wants", None
             return list(range(self.needs)), "The user wants pnpm.</think>\n\nUse pnpm.", None
@@ -1631,17 +1640,21 @@ def test_an_answer_still_thinking_at_its_limit_is_written_again_with_room(monkey
     step = {"id": "s0", "context": [{"role": "user", "content": "Install zod"}]}
     backend = Fake()
     got = judged.write(backend, step)
-    assert limits == [384, 384 + 2048] and "cut" not in got and got["text"].endswith("Use pnpm.")
+    assert limits == [384, 384 + 2048] and got["text"].endswith("Use pnpm.")
     # Finished within the first limit: asked once.
     limits.clear()
     backend.needs = 100
-    assert "cut" not in judged.write(backend, step) and limits == [384]
-    # Still thinking after the room: marked, and no verdict is given on it
-    # (no judge is asked: there is no backend to ask).
+    judged.write(backend, step)
+    assert limits == [384]
+    # Still thinking after the room: its thought is closed and it replies from
+    # there, so there is a reply to judge.
+    limits.clear(), prompts.clear()
     backend.needs = 10_000
-    cut = judged.write(backend, step)
-    assert cut["cut"] is True
-    assert judged.outcome(None, step, cut, got) == ("tie", "unclear")
+    got = judged.write(backend, step)
+    assert limits == [384, 384 + 2048, 384]
+    assert prompts[-1] == [1, 2, *range(384 + 2048), 99]
+    assert got["text"] == "The user wants\n</think>\n\nUse npm."
+    assert got["tokens"] == [*range(384 + 2048), 99, 7, 8]
 
 
 def test_answering_without_the_tool_the_version_in_use_calls_is_not_a_win():

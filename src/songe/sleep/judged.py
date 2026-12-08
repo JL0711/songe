@@ -41,6 +41,7 @@ from .prompts import paired_prompts, render
 
 ANSWER_TOKENS = 384   # each version's answer: long enough for a tool call
 REASONING_ROOM = 2048  # more for one still thinking then (the room practice/checks.py gives)
+CLOSE_THOUGHT = "\n</think>\n\n"  # written for one still thinking after that
 JUDGE_TOKENS = 48    # {"follows": "yes"}, with room for a short preamble
 PER_UNIT = 3          # moments per conversation or lesson (its last ones)
 MOMENTS = 24          # moments per Dream at most
@@ -144,8 +145,9 @@ def write(backend, step, max_tokens=ANSWER_TOKENS, notes=""):
 
     A model that reasons first can spend all of max_tokens thinking and never
     reach its reply, and the judge then reads half a thought. Such an answer
-    is written again with REASONING_ROOM more; one still thinking after that
-    is marked cut, and no verdict is given on it."""
+    is written again with REASONING_ROOM more. One still thinking after that
+    has its thought closed for it and replies from there, within max_tokens:
+    both versions get the same room, and every moment gets a reply to judge."""
     if notes:
         from ..proxy import with_lessons
 
@@ -153,11 +155,14 @@ def write(backend, step, max_tokens=ANSWER_TOKENS, notes=""):
     student, _ = paired_prompts(backend.tokenizer, step, backend.config)
     for limit in (max_tokens, max_tokens + REASONING_ROOM):
         y, text, _ = backend.sample(student, deterministic=True, max_tokens=limit)
-        cut = len(y) >= limit and thinking(backend.tokenizer, student, text)
-        if not cut:
+        if len(y) < limit or not thinking(backend.tokenizer, student, text):
             break
-    found = {"tokens": list(y), **answer(text, backend.tokenizer, step.get("tools"))}
-    return found | {"cut": True} if cut else found
+    else:
+        close = backend.tokenizer.encode(CLOSE_THOUGHT, add_special_tokens=False)
+        written = list(student) + list(y) + list(close)
+        more, rest, _ = backend.sample(written, deterministic=True, max_tokens=max_tokens)
+        y, text = list(y) + list(close) + list(more), text + CLOSE_THOUGHT + rest
+    return {"tokens": list(y), **answer(text, backend.tokenizer, step.get("tools"))}
 
 
 def thinking(tokenizer, prompt, text):
@@ -181,7 +186,7 @@ def answers(backend, journal, steps, name, check, kept_as=None, notes=""):
         check()
         out[step["id"]] = journal.unit(
             "-".join(["judged", name, *served, step["id"]]),
-            lambda step=step: kept(kept_as, f"answer{ANSWER_TOKENS}+{REASONING_ROOM}",
+            lambda step=step: kept(kept_as, f"answer{ANSWER_TOKENS}+{REASONING_ROOM}+close",
                                    [step["id"], revision_id(step), *served],
                                    lambda: write(backend, step, notes=notes)),
         )
@@ -407,9 +412,6 @@ def outcome(backend, step, before, after, store=None, asked=None, ask=None):
     info) with one."""
     if identical(before, after):
         return ("tie", "same") if store is None else ("tie", "same", {})
-    if before.get("cut") or after.get("cut"):
-        # Still thinking at the limit (write): there is no reply to judge.
-        return ("tie", "unclear") if store is None else ("tie", "unclear", {})
     was, now = does(backend, step, before), does(backend, step, after)
     local = decided(was, now, before, after)
     if store is None:
