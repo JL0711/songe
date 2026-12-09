@@ -159,22 +159,37 @@ def write(backend, step, max_tokens=ANSWER_TOKENS, notes=""):
     reach its reply, and the judge then reads half a thought. Such an answer
     is written again with REASONING_ROOM more. One still thinking after that
     has its thought closed for it and replies from there, within max_tokens:
-    both versions get the same room, and every moment gets a reply to judge."""
+    both versions get the same room, and every moment gets a reply to judge.
+    A tokenizer that cannot write the closing leaves the thought open: that
+    answer is marked cut and is given no verdict (outcome)."""
     if notes:
         from ..proxy import with_lessons
 
         step = step | {"context": with_lessons(step.get("context") or [], notes)}
     student, _ = paired_prompts(backend.tokenizer, step, backend.config)
+    cut = False
     for limit in (max_tokens, max_tokens + REASONING_ROOM):
         y, text, _ = backend.sample(student, deterministic=True, max_tokens=limit)
         if len(y) < limit or not thinking(backend.tokenizer, student, text):
             break
     else:
-        close = backend.tokenizer.encode(CLOSE_THOUGHT, add_special_tokens=False)
-        written = list(student) + list(y) + list(close)
-        more, rest, _ = backend.sample(written, deterministic=True, max_tokens=max_tokens)
-        y, text = list(y) + list(close) + list(more), text + CLOSE_THOUGHT + rest
-    return {"tokens": list(y), **answer(text, backend.tokenizer, step.get("tools"))}
+        try:
+            close = list(backend.tokenizer.encode(CLOSE_THOUGHT, add_special_tokens=False))
+        except Exception:  # noqa: BLE001 - a tokenizer without this form
+            close = []
+        if not close:
+            cut = True
+        else:
+            try:
+                more, rest, _ = backend.sample(list(student) + list(y) + close, deterministic=True, max_tokens=max_tokens)
+            except ValueError as exc:  # MLX: the model ended at once, with no reply
+                if "no tokens" not in str(exc):
+                    raise
+                more, rest = [], ""
+            rest = rest.split("<think>", 1)[0]  # a thought opened again is not a reply
+            y, text = list(y) + close + list(more), text + CLOSE_THOUGHT + rest
+    found = {"tokens": list(y), **answer(text, backend.tokenizer, step.get("tools"))}
+    return found | {"cut": True} if cut else found
 
 
 def thinking(tokenizer, prompt, text):
@@ -230,13 +245,14 @@ def asks_no_tools(backend, step):
     are asked, and only about feedback that says not to and names tools or an
     action with them: alone, they read "three bullet points at most" as no
     tools, and "read the file, then answer" (live, a 4B). A reply that cannot
-    be read is a no."""
+    be read is a no, and the first answer in it is the one that counts."""
     guide = guide_of(step)
     if not (SAYS_NOT.search(guide) and ACTIONS.search(guide)):
         return False
     with backend.base():
         text = ask(backend, NO_TOOLS.format(guide=guide), NO_TOOLS_PREFILL)
-    return bool(re.search(r'"no_tools"\s*:\s*"\s*yes(?![a-z])', visible(text or ""), re.I))
+    found = re.search(r'"no_tools"\s*:\s*"\s*(yes|no)(?![a-z])', visible(text or ""), re.I)
+    return bool(found) and found.group(1).lower() == "yes"
 
 
 def does(backend, step, answer):
@@ -440,6 +456,10 @@ def outcome(backend, step, before, after, store=None, asked=None, ask=None):
     info) with one."""
     if identical(before, after):
         return ("tie", "same") if store is None else ("tie", "same", {})
+    if before.get("cut") or after.get("cut"):
+        # No reply to judge: a thought that could not be closed (write), or
+        # one an older version of this check left in a Dream's journal.
+        return ("tie", "unclear") if store is None else ("tie", "unclear", {})
     was, now = does(backend, step, before), does(backend, step, after)
     no_tools = functools.cache(lambda: asks_no_tools(backend, step))  # asked only if needed
     local = decided(was, now, before, after, no_tools)

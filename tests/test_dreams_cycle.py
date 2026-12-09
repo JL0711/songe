@@ -1657,6 +1657,72 @@ def test_an_answer_still_thinking_at_its_limit_is_written_again_with_room(monkey
     assert got["tokens"] == [*range(384 + 2048), 99, 7, 8]
 
 
+def thinking_backend(monkeypatch, *, encode, after_close):
+    """A model still thinking at every limit; after_close() is what it writes
+    once its thought has been closed for it (the prompt then ends in 99)."""
+    from songe.sleep import judged
+
+    monkeypatch.setattr(judged, "paired_prompts", lambda tok, step, config: ([1, 2], None))
+    monkeypatch.setattr(judged, "answer", lambda text, tok, tools: {"text": text, "tool_calls": [], "valid": True})
+
+    class Tokenizer:
+        def decode(self, ids):
+            return "<|im_start|>assistant\n<think>\n"
+
+        def encode(self, text, add_special_tokens=True):
+            return encode(text)
+
+    class Fake:
+        tokenizer, config = Tokenizer(), None
+
+        def sample(self, prompt, seed=None, *, deterministic=False, max_tokens=None):
+            if prompt[-1] == 99:
+                return after_close()
+            return list(range(max_tokens)), "The user wants", None
+
+    return Fake()
+
+
+def test_a_thought_that_cannot_be_closed_is_given_no_verdict(monkeypatch):
+    """A tokenizer that cannot write the closing leaves the thought open, and
+    nothing of it is shown to the judge. An older Dream's journal can hold the
+    same mark."""
+    from songe.sleep import judged
+
+    def cannot(text):
+        raise TypeError("no such form")
+
+    step = {"id": "s0", "context": [{"role": "user", "content": "Install zod"}]}
+    cut = judged.write(thinking_backend(monkeypatch, encode=cannot, after_close=lambda: ([7], "x", None)), step)
+    assert cut["cut"] is True
+    replies = {"text": "Use pnpm.", "tool_calls": [], "valid": True}
+    assert judged.outcome(None, step, cut, replies) == ("tie", "unclear")
+    assert judged.outcome(None, step, replies, cut) == ("tie", "unclear")
+    assert judged.outcome(None, step, replies | {"cut": True}, replies | {"text": "Use npm."}) == ("tie", "unclear")
+
+
+def test_a_reply_that_ends_at_once_or_thinks_again_after_the_close_is_no_reply(monkeypatch):
+    from songe.sleep import judged
+
+    step = {"id": "s0", "context": [{"role": "user", "content": "Install zod"}]}
+
+    def ends_at_once():  # MLX raises when the model writes nothing
+        raise ValueError("Model generated no tokens")
+
+    got = judged.write(thinking_backend(monkeypatch, encode=lambda t: [99], after_close=ends_at_once), step)
+    assert got["text"] == "The user wants\n</think>\n\n" and "cut" not in got
+
+    def another():
+        raise ValueError("another error")
+
+    with pytest.raises(ValueError, match="another"):
+        judged.write(thinking_backend(monkeypatch, encode=lambda t: [99], after_close=another), step)
+
+    again = lambda: ([7, 8], "Use npm.<think>\nOr maybe", None)  # noqa: E731
+    got = judged.write(thinking_backend(monkeypatch, encode=lambda t: [99], after_close=again), step)
+    assert got["text"] == "The user wants\n</think>\n\nUse npm."
+
+
 def test_answering_without_the_tool_the_version_in_use_calls_is_not_a_win():
     """Live run: both wins of an adopted version were it answering from memory
     where the version in use searched the code first; the feedback was about
@@ -1688,6 +1754,23 @@ def test_only_feedback_against_an_action_is_asked_about_tools(monkeypatch, guide
     monkeypatch.setattr(judged, "ask", lambda backend, prompt, prefill: prefill + 'yes"}')
     backend = SimpleNamespace(base=nullcontext)
     assert judged.asks_no_tools(backend, {"id": "s", "context": [], "lesson": guide}) is asked
+
+
+def test_the_first_answer_in_the_judges_reply_is_the_one_that_counts(monkeypatch):
+    """A 4B can go on after its answer; a later "yes" in the rambling is not it."""
+    from contextlib import nullcontext
+
+    from songe.sleep import judged
+
+    backend = SimpleNamespace(base=nullcontext)
+    step = {"id": "s", "context": [], "lesson": "别运行命令，直接答。"}
+    for reply, asked in (
+        ('no", "why": "x"}\n{"no_tools": "yes"}', False),
+        ('yes"}\n{"no_tools": "no"}', True),
+        ("It is hard to say.", False),
+    ):
+        monkeypatch.setattr(judged, "ask", lambda b, prompt, prefill, reply=reply: prefill + reply)
+        assert judged.asks_no_tools(backend, step) is asked
 
 
 def test_dropping_a_tool_call_wins_when_the_feedback_asks_for_that(monkeypatch):
