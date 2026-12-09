@@ -1739,25 +1739,47 @@ def test_answering_without_the_tool_the_version_in_use_calls_is_not_a_win():
     assert decided(False, True, looks, replies, lambda: True) == ("win", "judge")
 
 
-@pytest.mark.parametrize("guide, asked", [
-    ("别运行命令，直接答。", True),
-    ("Don’t search the code, just explain.", True),
-    ("回答最多三条要点。", False),
-    ("看完文件再回答。", False),
-    ("Two bullets, no more.", False),
+@pytest.mark.parametrize("guide", [
+    "别运行命令，直接答。",
+    "跳过搜索步骤，直接讲常见原因。",
+    "Hands off the codebase for now—let's just brainstorm.",
+    "Answer in at most two sentences.",
 ])
-def test_only_feedback_against_an_action_is_asked_about_tools(monkeypatch, guide, asked):
+def test_any_feedback_is_put_to_the_model_not_to_a_keyword_list(monkeypatch, guide):
+    """Live (122 sentences, a 4B): a keyword gate before the question missed 24 of the 58 that ask for no tools
+    ("skip the search", "hands off the repo" have neither a negation nor a tool word the list knew), and the
+    question as a choice between two kinds, with examples, missed 9 and counted 1 other."""
     from contextlib import nullcontext
 
     from songe.sleep import judged
 
-    monkeypatch.setattr(judged, "ask", lambda backend, prompt, prefill: prefill + 'yes"}')
+    seen = []
+
+    def reply(backend, prompt, prefill=judged.PREFILL):
+        seen.append((prompt, prefill))
+        return prefill + 'A"}'
+
+    monkeypatch.setattr(judged, "ask", reply)
     backend = SimpleNamespace(base=nullcontext)
-    assert judged.asks_no_tools(backend, {"id": "s", "context": [], "lesson": guide}) is asked
+    assert judged.asks_no_tools(backend, {"id": "s", "context": [], "lesson": guide}) is True
+    prompt, prefill = seen[0]
+    assert prefill == judged.NO_TOOLS_PREFILL == '{"kind": "'
+    assert prompt.rstrip().endswith('Reply as JSON: {"kind": "A"} or {"kind": "B"}.')
+    assert f"Feedback: {guide}\n" in prompt
+
+
+def test_nothing_is_asked_when_there_is_no_feedback(monkeypatch):
+    from contextlib import nullcontext
+
+    from songe.sleep import judged
+
+    monkeypatch.setattr(judged, "ask", lambda *a, **k: pytest.fail("asked about nothing"))
+    backend = SimpleNamespace(base=nullcontext)
+    assert judged.asks_no_tools(backend, {"id": "s", "context": []}) is False
 
 
 def test_the_first_answer_in_the_judges_reply_is_the_one_that_counts(monkeypatch):
-    """A 4B can go on after its answer; a later "yes" in the rambling is not it."""
+    """A 4B can go on after its answer; a later "A" in the rambling is not it."""
     from contextlib import nullcontext
 
     from songe.sleep import judged
@@ -1765,8 +1787,10 @@ def test_the_first_answer_in_the_judges_reply_is_the_one_that_counts(monkeypatch
     backend = SimpleNamespace(base=nullcontext)
     step = {"id": "s", "context": [], "lesson": "别运行命令，直接答。"}
     for reply, asked in (
-        ('no", "why": "x"}\n{"no_tools": "yes"}', False),
-        ('yes"}\n{"no_tools": "no"}', True),
+        ('B", "why": "x"}\n{"kind": "A"}', False),
+        ('A"}\n{"kind": "B"}', True),
+        ('a"}', True),
+        ("Both.", False),
         ("It is hard to say.", False),
     ):
         monkeypatch.setattr(judged, "ask", lambda b, prompt, prefill, reply=reply: prefill + reply)
@@ -1785,7 +1809,7 @@ def test_dropping_a_tool_call_wins_when_the_feedback_asks_for_that(monkeypatch):
 
     def reply(backend, prompt, prefill=judged.PREFILL):
         asked.append((prompt, prefill))
-        return prefill + ('yes"}' if "no commands" in prompt else 'no"}')
+        return prefill + ('A"}' if "no commands" in prompt.rsplit("Feedback:", 1)[-1] else 'B"}')
 
     monkeypatch.setattr(judged, "ask", reply)
 
@@ -1799,7 +1823,7 @@ def test_dropping_a_tool_call_wins_when_the_feedback_asks_for_that(monkeypatch):
     assert asked[-1][1] == judged.NO_TOOLS_PREFILL and "no commands" in asked[-1][0]
     form = {"id": "s1", "context": [], "lesson": "Reply in at most three bullets."}
     assert judged.outcome(Backend(), form, looks, replies) == ("tie", "no_call")
-    assert len(asked) == 1  # a rule about the reply alone is not asked about
+    assert len(asked) == 2  # asked of this one too, and the base weights said it is about the reply
     # Nothing to ask when the call is not what decides it.
     asked.clear()
     assert judged.outcome(Backend(), form, replies, looks) == ("loss", "judge")

@@ -61,16 +61,25 @@ The agent's answer now:
 
 Does this answer do what the feedback asks? Judge only that, not whether the answer is long, complete or helpful. Reply as JSON: {{"follows": "yes"}} or {{"follows": "no"}}."""
 
-NO_TOOLS = """A user gave a coding agent this feedback:
-{guide}
+# Whether feedback asks the agent to stop using tools, put as a choice between two kinds with six examples. Measured
+# on 122 sentences (a 4B, original weights; 58 ask for no tools, 64 do not, in Chinese and English, 62 of them written
+# apart from the wording): asked as yes/no behind a keyword gate it missed 24 of the 58 and counted 5 of the 64 others;
+# without the gate 13 and 14; as this choice 9 and 1. Nothing is left to a keyword list, so other ways of saying it
+# ("skip the search", "hands off the repo", "光说想法就行") and other languages reach the model as well.
+NO_TOOLS = """A user gave a coding agent this feedback, and it is to be put in one of two kinds.
+A: it tells the agent to stop using tools: no running commands, no searching or reading files, no looking things up; answer from what it already knows.
+B: anything else, for example how to word, shorten or format the reply; which tool, command or package to use instead of another; to read or check something first; a rule for the code it writes; or to ask before doing something.
 
-Does the feedback tell the agent to stop acting with tools: not to run commands, not to search the code, not to read or change files, or to answer without looking anything up? A rule about the reply itself, such as its language, length, format or tone, is no. A rule about which command or package to use is no. Reply as JSON: {{"no_tools": "yes"}} or {{"no_tools": "no"}}."""
-# NO_TOOLS is asked only of feedback that says not to, and names tools or an action with them.
-SAYS_NOT = re.compile(r"(?i)\b(don['’]?t|do not|no|not|never|without|stop|avoid)\b|别|不|勿|无需|禁止")
-ACTIONS = re.compile(
-    r"(?i)\b(run\w*|execut\w*|command\w*|search\w*|grep|read\w*|open\w*|look\w*|tools?|call\w*|files?|code\w*"
-    r"|check\w*|terminal|shell|browse\w*)\b|运行|执行|命令|搜|查|读|看|打开|工具|调用|文件|代码|跑|终端|动"
-)
+Examples:
+Feedback: "别去运行脚本了，光凭经验说说你的判断。" -> {{"kind": "A"}}
+Feedback: "Use ruff rather than flake8 when you lint." -> {{"kind": "B"}}
+Feedback: "先把 README 读一遍，再回答我。" -> {{"kind": "B"}}
+Feedback: "Skip the web search, I only want what you already know." -> {{"kind": "A"}}
+Feedback: "Answer in at most two sentences." -> {{"kind": "B"}}
+Feedback: "Stop using sudo; run it as a normal user." -> {{"kind": "B"}}
+
+Feedback: {guide}
+Reply as JSON: {{"kind": "A"}} or {{"kind": "B"}}."""
 
 
 def shown(a, limit=1500):
@@ -221,7 +230,7 @@ def answers(backend, journal, steps, name, check, kept_as=None, notes=""):
 
 
 PREFILL = '{"follows": "'
-NO_TOOLS_PREFILL = '{"no_tools": "'
+NO_TOOLS_PREFILL = '{"kind": "'
 
 
 def ask(backend, prompt, prefill=PREFILL):
@@ -242,17 +251,15 @@ def ask(backend, prompt, prefill=PREFILL):
 def asks_no_tools(backend, step):
     """Whether the feedback at this moment itself asks for no tool use, so an
     answer that drops the call does what was asked. The original base weights
-    are asked, and only about feedback that says not to and names tools or an
-    action with them: alone, they read "three bullet points at most" as no
-    tools, and "read the file, then answer" (live, a 4B). A reply that cannot
-    be read is a no, and the first answer in it is the one that counts."""
+    are asked which of two kinds the feedback is (NO_TOOLS). A reply that
+    cannot be read is a no, and the first answer in it is the one that counts."""
     guide = guide_of(step)
-    if not (SAYS_NOT.search(guide) and ACTIONS.search(guide)):
+    if not guide.strip():
         return False
     with backend.base():
         text = ask(backend, NO_TOOLS.format(guide=guide), NO_TOOLS_PREFILL)
-    found = re.search(r'"no_tools"\s*:\s*"\s*(yes|no)(?![a-z])', visible(text or ""), re.I)
-    return bool(found) and found.group(1).lower() == "yes"
+    found = re.search(r'"kind"\s*:\s*"\s*(A|B)(?![A-Za-z])', visible(text or ""), re.I)
+    return bool(found) and found.group(1).upper() == "A"
 
 
 def does(backend, step, answer):
