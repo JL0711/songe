@@ -972,12 +972,64 @@ def test_a_slice_counts_what_it_holds_on_the_card_itself(config, store, monkeypa
     reserved.update(now=3_200, peak=4_000)
     share.sample()
     assert share.peak() == 4_500
-    assert store.get("slice_device_peak")["bytes"] == 4_500
+    assert store.get("slice_device_peak") == {"at": store.get("slice_device_peak")["at"], "bytes": 4_500, "final": False}
+    # Only the count made at the slice's end is final, even when nothing changed.
+    share.sample(final=True)
+    assert store.get("slice_device_peak")["final"] is True
     # Without torch's card in use nothing is claimed, and nothing fails.
     monkeypatch.setitem(sys.modules, "torch", None)
     other = measurement.DeviceShare(None, config, store)
     other.sample()
     assert other.peak() is None
+
+
+def fake_torch_cards(monkeypatch, free, reserved, devices=1):
+    import sys
+
+    from songe.sleep import measurement
+
+    monkeypatch.setattr(measurement, "TrainingPlatform", lambda platform, config: platform)
+    monkeypatch.setattr(
+        measurement, "snapshot",
+        lambda platform: SimpleNamespace(vram=[SimpleNamespace(memory_free=f) for f in free]),
+    )
+    cuda = SimpleNamespace(
+        is_available=lambda: True, is_initialized=lambda: True, device_count=lambda: devices,
+        memory_reserved=lambda d: reserved["now"], max_memory_reserved=lambda d: reserved["peak"],
+    )
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace(cuda=cuda))
+
+
+def test_memory_another_program_gives_back_does_not_shrink_what_is_beside(config, store, monkeypatch):
+    """Another program held 2 000 when the slice began and left while it ran:
+    the card then falls by less than the slice's reserve, which says nothing
+    about what the slice holds beside the reserve (before, the gap went to
+    0 for good, and a small overrun was no longer learned)."""
+    from songe.sleep import measurement
+
+    free, reserved = [8_000], {"now": 3_000, "peak": 3_000}
+    fake_torch_cards(monkeypatch, free, reserved)
+    share = measurement.DeviceShare(None, config, store)
+    free[0] = 4_500  # ours: 3 000 reserved and 500 beside it
+    share.sample()
+    assert share.peak() == 3_500
+    free[0] = 6_500  # the other program leaves
+    share.sample()
+    assert share.peak() == 3_500
+
+
+def test_a_slice_claims_nothing_unless_one_card_is_both_watched_and_seen_by_torch(config, store, monkeypatch):
+    """With two cards a card's fall and a reserve do not pair up: the stop is
+    then learned as before, from the cards alone."""
+    from songe.sleep import measurement
+
+    reserved = {"now": 3_000, "peak": 3_000}
+    for free, devices in (([10_000, 10_000], 2), ([10_000], 2), ([10_000, 10_000], 1)):
+        fake_torch_cards(monkeypatch, list(free), reserved, devices)
+        share = measurement.DeviceShare(None, config, store)
+        share.sample(final=True)
+        assert share.peak() is None
+    assert store.get("slice_device_peak") is None
 
 
 def test_a_held_size_is_retried_at_most_twice(store, monkeypatch):

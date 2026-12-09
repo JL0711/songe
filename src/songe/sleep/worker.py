@@ -1622,7 +1622,7 @@ def run(
 
         from .cleanup import collect_work
 
-        share.sample()  # the last count of a stopped slice
+        share.sample(final=True)  # the last count of a stopped slice
         try:
             collect_work(store, policy_config)
         except Exception:

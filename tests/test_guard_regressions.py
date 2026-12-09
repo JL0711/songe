@@ -479,11 +479,15 @@ async def test_scheduler_persists_stop_after_final_child_write(
     assert scheduler.memory_stop_sample is None
 
 
-@pytest.mark.parametrize("written, learned", [(1001.0, None), (999.0, 2.42)])
-async def test_a_stop_is_learned_up_to_what_the_slice_itself_held(config, store, written, learned):
+@pytest.mark.parametrize(
+    "written, final, learned",
+    [(1001.0, True, None), (999.0, True, 2.42), (1001.0, False, 2.42)],
+)
+async def test_a_stop_is_learned_up_to_what_the_slice_itself_held(config, store, written, final, learned):
     """The other program can give its memory back before the stopped slice is
-    gone. Only the slice's own count, written by this slice, keeps it out of
-    the correction then."""
+    gone. Only the slice's own count, written by this slice at its end, keeps
+    it out of the correction then: not a count from an earlier slice, nor the
+    last one of a slice killed in a long call (it lies below what it held)."""
     from songe.schedule import Scheduler
 
     config.save(store.root)
@@ -493,7 +497,7 @@ async def test_a_stop_is_learned_up_to_what_the_slice_itself_held(config, store,
     scheduler.calibrating = scheduler.exporting = False
     scheduler.memory_nights_before = store.nights()
     scheduler.calibration_started = 1000.0
-    store.set("slice_device_peak", {"at": written, "bytes": 4_200})
+    store.set("slice_device_peak", {"at": written, "bytes": 4_200, "final": final})
     scheduler.cards_free = lambda: [11_600]  # all of it came back
     scheduler.memory_stop_sample = memory.stopped_sample(
         memory.snapshot(platform(Memory(24 * GB, 7 * GB))),

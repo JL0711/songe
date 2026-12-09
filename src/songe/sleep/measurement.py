@@ -19,8 +19,10 @@ class DeviceShare:
     is the smallest gap seen between the card's fall and the reserve: a
     program that starts later only widens the gap.
 
-    Watches the cards the guard watches. Made before the first use of a
-    card. Never fails the work it watches.
+    Watches the card the guard watches, when torch sees that one card alone
+    (with more, a card's fall and a reserve do not pair up, and nothing is
+    claimed). Made before the first use of a card. Never fails the work it
+    watches.
     """
 
     KEY = "slice_device_peak"
@@ -34,7 +36,11 @@ class DeviceShare:
         except Exception:  # noqa: BLE001 - no reading: nothing is claimed
             self.platform, self.free = None, []
 
-    def sample(self):
+    def sample(self, final=False):
+        """Count now. final: the slice's last count, written even if it did
+        not change. A slice killed in a long call never makes one, and its
+        last count then lies below what it held when it was killed, so only
+        a final count is used for sizing (schedule.Scheduler.finish)."""
         try:
             torch = sys.modules.get("torch")
             api = next(
@@ -42,7 +48,7 @@ class DeviceShare:
                  if a is not None and a.is_available() and a.is_initialized()),
                 None,
             )
-            if api is None or not self.free:
+            if api is None or len(self.free) != 1 or api.device_count() != 1:
                 return
             devices = range(api.device_count())
             before = max(api.memory_reserved(d) for d in devices)
@@ -53,11 +59,14 @@ class DeviceShare:
             if before and before == after:
                 pairs = zip(self.free, cards, strict=True)
                 fall = max(max(0, was - card.memory_free) for was, card in pairs)
-                gap = max(0, fall - before)
-                self.beside = gap if self.beside is None else min(self.beside, gap)
+                # A fall below the reserve means another program gave memory
+                # back since the start: that says nothing of what is beside it.
+                if fall >= before:
+                    gap = fall - before
+                    self.beside = gap if self.beside is None else min(self.beside, gap)
             peak = self.peak()
-            if peak and peak != self.saved:
-                self.store.set(self.KEY, {"at": time.time(), "bytes": peak})
+            if peak and (final or peak != self.saved):
+                self.store.set(self.KEY, {"at": time.time(), "bytes": peak, "final": final})
                 self.saved = peak
         except Exception:  # noqa: BLE001
             return

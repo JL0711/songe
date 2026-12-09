@@ -939,12 +939,14 @@ class Scheduler:
 
                 # The stopped worker is gone, so its memory is back: what the
                 # cards still lack now is another program's (learn_peak). Its
-                # own count counts only if this slice wrote it.
+                # own count counts only if this slice wrote it at its end: a
+                # killed one leaves an earlier, lower count.
                 await asyncio.sleep(1)
                 free = await asyncio.to_thread(self.cards_free)
                 share = self.store.get("slice_device_peak") or {}
                 since = getattr(self, "calibration_started", None)
-                own = share.get("bytes") if since and share.get("at", 0) >= since else None
+                fresh = since and share.get("final") and share.get("at", 0) >= since
+                own = share.get("bytes") if fresh else None
                 if learn_peak(self.store, self.store.get("last_memory_stop"), free, own):
                     self.store.event(
                         "stop",
