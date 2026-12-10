@@ -399,6 +399,14 @@ FRAME = frozenset(
 )
 
 
+def content_words(text):
+    """The words that say what a sentence is about: the words every
+    instruction is built from (FRAME) left out, endings ignored."""
+    from ..quick import _tokens, stem
+
+    return {stem(w) for w in _tokens(text) if w not in FRAME and len(w) > 1} - FRAME
+
+
 def voiced(text, said):
     """How much of a sentence the model worded is what the user wrote: the
     share of its content words (the words every instruction is built from
@@ -413,7 +421,7 @@ def voiced(text, said):
 
     if any(ch.isalpha() and not unicodedata.name(ch, "").startswith("LATIN") for ch in str(said)):
         return 1.0
-    content = {stem(w) for w in _tokens(text) if w not in FRAME and len(w) > 1} - FRAME
+    content = content_words(text)
     theirs = {stem(w) for w in _tokens(said)}
     found = sum(
         any(w == t or (min(len(w), len(t)) >= 4 and (w.startswith(t) or t.startswith(w))) for t in theirs)

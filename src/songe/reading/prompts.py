@@ -372,14 +372,24 @@ TURN_EXAMPLES = {
 }
 
 
-def turn_example(sentence):
-    """The question's example (TURN_EXAMPLES) a sentence of a wish repeats, or
-    None: "For code: answer in Chinese." and "Use plain text, no LaTeX." do."""
+def turn_examples(sentence):
+    """The question's examples (TURN_EXAMPLES) a sentence of a wish is made
+    of: the one it repeats ("For code: answer in Chinese.", "Use plain text,
+    no LaTeX."), or several run together with nothing else ("Keep answers
+    short and plain text, no emojis or LaTeX.": live, qwen3:4b-instruct,
+    2026-12-10, for a user who only asked for Markdown tables)."""
+    from .rules import content_words
+
     core = re.sub(r"^for [^:]{1,80}:\s*", "", str(sentence).strip().lower())
     core = " ".join(re.sub(r"[^\w\s]", " ", core).split())
     core = re.sub(r"^(always|please)\s+", "", core)
     core = re.sub(r"^use\s+", "", core)
-    return core if core in TURN_EXAMPLES else None
+    if core in TURN_EXAMPLES:
+        return [core]
+    words = content_words(core)
+    parts = {example: named for example in TURN_EXAMPLES if (named := content_words(example)) <= words}
+    several = len({TURN_EXAMPLES[example] for example in parts}) > 1
+    return list(parts) if several and set().union(*parts.values()) == words else []
 
 
 def without_examples(wish, message):
@@ -389,8 +399,8 @@ def without_examples(wish, message):
     from .rules import SENTENCES
 
     parts = [p for p in SENTENCES.split(str(wish or "").strip()) if p.strip()]
-    kept = [p for p in parts
-            if not ((key := turn_example(p)) and not re.search(TURN_EXAMPLES[key], str(message), re.I))]
+    kept = [p for p in parts if not (examples := turn_examples(p))
+            or any(re.search(TURN_EXAMPLES[example], str(message), re.I) for example in examples)]
     return wish if len(kept) == len(parts) else " ".join(kept)
 
 
@@ -586,7 +596,7 @@ def turn_verdict(answer, message="", earlier=""):
     none of the names the user's message gives (a library, a command, a
     file) is not used either, and a command the user typed is kept whole,
     with its runner (whole_commands)."""
-    from .rules import voiced
+    from .rules import SENTENCES, voiced
 
     if not isinstance(answer, dict):
         return None, ""
@@ -597,11 +607,20 @@ def turn_verdict(answer, message="", earlier=""):
         return "task", ""
     wish, said = " ".join(str(answer.get("wish") or "").split()), message.lower()
     own = without_examples(wish, message)
-    if wish and not own:
-        return kind, ""  # nothing but the question's own examples, pasted back
+    if wish and not own or said.isascii() and any(
+        name in own.lower() and name not in said for name in TURN_EXAMPLE_NAMES
+    ):
+        # Nothing but the question's own examples pasted back, or one of them
+        # in the wish: the answer says nothing of this message, and its kind
+        # no more. Live (qwen3:4b-instruct, 2026-12-10, 60 conversations each
+        # ending on a standing rule): "task" for all 60, and 34 wishes of
+        # nothing but the examples; a rule said in three conversations was
+        # lost, and so were 4 of the 5 said after the agent's tool calls. The
+        # user's own words decide: when one of their sentences says the wish
+        # lasts (lasts), it does, in those words.
+        sentences = SENTENCES.split(" ".join(message.split()))
+        return ("lasting", own_words(message)) if any(map(lasts, sentences)) else (kind, "")
     wish = own
-    if said.isascii() and any(name in wish.lower() and name not in said for name in TURN_EXAMPLE_NAMES):
-        return kind, ""
     if not 12 <= len(wish) <= 140:
         return "lasting", ""
     if not voiced(wish, message) and voiced(wish, f"{earlier}\n{message}") < 1:

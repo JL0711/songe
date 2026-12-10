@@ -250,12 +250,13 @@ def test_the_questions_examples_pasted_before_a_wish_are_left_out():
     docker = "以后所有 Dockerfile 在启动命令前一律加上 `USER appuser` 切非 root 用户。改一下。"
     pasted = "Answer in Chinese. Keep answers short. Use plain text, no LaTeX. Use USER appuser in all Dockerfiles."
     assert verdict(pasted, docker) == ("lasting", "Use USER appuser in all Dockerfiles.")
-    # Nothing but the examples (a scope put first is no different): no wish of
-    # the user's, so the turn waits like a change wanted once.
+    # Nothing but the examples (a scope put first is no different): the
+    # answer says nothing of the message. The user's own words say the wish
+    # lasts ("以后", "一律"), so it is a standing wish, in their words.
     tldr = "以后回答一律第一行先写 `TL;DR: ` 一句话结论，再往下展开。麻烦按这个格式重来。"
-    assert verdict("Answer in Chinese.", tldr) == ("once", "")
+    assert verdict("Answer in Chinese.", tldr) == ("lasting", "以后回答一律第一行先写 `TL;DR: ` 一句话结论，再往下展开。")
     js = "这个项目里写 JS 函数一律用箭头函数，不要用 function 关键字。"
-    assert verdict("For code: answer in Chinese. Keep answers short. Use plain text, no LaTeX.", js) == ("once", "")
+    assert verdict("For code: answer in Chinese. Keep answers short. Use plain text, no LaTeX.", js) == ("lasting", js)
     # In English too.
     curl = "Always add `-sS` and `--fail-with-body` to curl commands going forward."
     assert verdict("Keep answers short. Always add -sS and --fail-with-body to curl commands.", curl) == (
@@ -267,6 +268,51 @@ def test_the_questions_examples_pasted_before_a_wish_are_left_out():
     assert verdict("Use plain text, not LaTeX.", "no latex please, plain text from now on") == (
         "lasting", "Use plain text, not LaTeX.")
     assert verdict("Use tabs, not spaces.", "I prefer tabs, not spaces") == ("lasting", "Use tabs, not spaces.")
+
+
+def test_a_wish_of_the_questions_examples_leaves_the_turn_to_the_users_own_words():
+    """Live (qwen3:4b-instruct, 2026-12-10, 60 conversations each ending on a
+    standing rule): the turn question answered "task" for all 60, and 34
+    wishes were only its examples ("Answer in Chinese."). Taking that "task",
+    the TL;DR rule said in three conversations was lost, and so were 4 of the
+    5 rules said after the agent's tool calls (there "new work" stands)."""
+    from songe.reading import prompts as P
+
+    task = {"standing": "yes", "kind": "task", "wish": "Answer in Chinese."}
+    tldr = "记住从现在起每次回复都要在最开头放一行 `TL;DR: ` 总结，然后再解释细节。重写一遍。"
+    assert P.turn_verdict(task, tldr) == ("lasting", "记住从现在起每次回复都要在最开头放一行 `TL;DR: ` 总结，然后再解释细节。")
+    curl = "In this repo, always include both `-sS` and `--fail-with-body` in every curl command. Redo it."
+    assert P.turn_verdict(task, curl) == (
+        "lasting", "In this repo, always include both `-sS` and `--fail-with-body` in every curl command.")
+    # A name from the examples in the wish of an English message: the same.
+    polars = {"standing": "yes", "kind": "task", "wish": "Use polars, and add -sS to curl commands."}
+    assert P.turn_verdict(polars, curl)[0] == "lasting"
+    # The rule is not the first sentence: a standing wish, worded by the
+    # lesson question (no note in words the user did not write).
+    configs = "这个项目的配置文件全在 `configs/` 目录下，不在根目录。以后读配置一律直接读 `configs/<文件名>`，重新确认并回答。"
+    assert P.turn_verdict(task, configs) == ("lasting", "")
+    # Words that do not say the wish lasts leave the model's kind.
+    assert P.turn_verdict(task, "跑完测试以后再提交，重新来一遍。") == ("task", "")
+    assert P.turn_verdict(task, "The build always fails on Windows. Fix it.") == ("task", "")
+    assert P.turn_verdict(task, "升级 Node 20 以后 build 就挂了，帮我修一下。") == ("task", "")
+    assert P.turn_verdict(task, "We use ruff here, not flake8. Redo the check.") == ("task", "")
+
+    # Several examples run together in one sentence are no wish either (live,
+    # the same night), unless the message says one of them.
+    tables = {"standing": "yes", "kind": "task",
+              "wish": "Use Markdown tables. Keep answers short and plain text, no emojis or LaTeX."}
+    assert P.turn_verdict(tables, "以后做对比类回答一律用 Markdown 表格呈现。按表格重写一下。") == ("lasting", "Use Markdown tables.")
+    assert P.turn_verdict(tables, "对比都用 Markdown 表格，回答简短点。") == ("lasting", tables["wish"])
+    # One example said another way is the user's ("no markdown" as plain text).
+    assert P.turn_examples("Use plain text.") == [] and P.turn_examples("Keep answers to two lines.") == []
+
+
+def test_a_rule_said_after_tool_calls_with_only_an_example_for_a_wish_is_kept(store):
+    record_session(store, reply_text="以后查配置文件一律去 `configs/` 目录读，根目录没有配置。重新查一下告诉我结果。")
+    read(store, Judging("yes", "task", "Answer in Chinese."))
+    wish = next(s for s in reading.signals(store) if s["type"] == "correction")
+    assert wish["turn_kind"] == "lasting"
+    assert wish["lesson"] == "以后查配置文件一律去 `configs/` 目录读，根目录没有配置。"
 
 
 def test_a_wish_limited_to_now_is_not_a_standing_wish():
