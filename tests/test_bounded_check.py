@@ -30,3 +30,19 @@ def test_scoring_and_judging_use_the_same_moments():
     scored = {s["id"] for s in gate_moments(steps, judged.PER_UNIT)}
     assert {s["id"] for s in judged.moments(steps)} <= scored
     assert sampled(steps[:2], 3) == steps[:2]
+
+
+def test_the_check_judges_new_conversations_and_old_ones():
+    """Live (2026-12-09): 60 new conversations, and the 24 moments judged all
+    came from older ones (taken as stored, oldest first)."""
+    old = [{"id": f"old{c}-0", "conversation": f"old{c}", "source_id": c} for c in range(30)]
+    new = [{"id": f"new{c}-0", "conversation": f"new{c}", "source_id": 100 + c} for c in range(60)]
+    judged_ids = {s["conversation"] for s in judged.moments(old + new)}
+    assert len(judged_ids) == judged.MOMENTS
+    assert sum(c.startswith("new") for c in judged_ids) == judged.MOMENTS // 2
+    assert "new59" in judged_ids and "old0" in judged_ids
+    # A conversation with a new moment is new again.
+    old[5]["observed_id"] = 500
+    assert "old5" in {s["conversation"] for s in judged.moments(old + new)}
+    # The same moments every time.
+    assert judged.moments(old + new) == judged.moments(old + new)

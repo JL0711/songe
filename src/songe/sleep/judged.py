@@ -99,13 +99,28 @@ def said(content):
 def moments(steps):
     """The gate's held-out steps to judge: each unit's PER_UNIT sampled
     moments (practice.pool.sampled, the same ones the gate scores), units in
-    turn so every one counts before any gets more, MOMENTS at most."""
+    turn so every one counts before any gets more, MOMENTS at most.
+
+    Units are taken from both ends of time in turn: the conversation with the
+    newest moment, the one with the oldest, the next newest, and so on. Taken
+    as they were stored, oldest first, a check of more than MOMENTS
+    conversations never saw the new ones, whose lessons the candidate was
+    trained on (live, qwen3:4b-instruct, 2026-12-09: 60 new conversations,
+    and the 24 moments judged all came from older ones: 1 win, 2 losses, 21
+    ties); the old ones still show what it may have unlearned."""
     from ..practice.pool import sampled
+    from ..steps import revision_id
 
     units = {}
     for s in steps:
         units.setdefault(s["conversation"], []).append(s)
-    queues = [sampled(ss, PER_UNIT) for ss in units.values()]
+    by_time = sorted(units.values(), key=lambda ss: -max(revision_id(s) for s in ss))  # ties as stored
+    order = []
+    while by_time:
+        order.append(by_time.pop(0))
+        if by_time:
+            order.append(by_time.pop())
+    queues = [sampled(ss, PER_UNIT) for ss in order]
     out = []
     while any(queues) and len(out) < MOMENTS:
         for q in queues:
