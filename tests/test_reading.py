@@ -329,6 +329,30 @@ def test_a_rule_sentence_carries_what_its_turn_was(store):
     assert (rule["text"], rule["turn_kind"]) == ("Always keep the old entry point working.", "task")
 
 
+def test_words_that_also_complain_say_a_wish_lasts_only_where_they_ask():
+    from songe.reading import prompts as P
+
+    for said in (
+        "Always add -sS to curl commands.", "In this repo, always put `*,` first.", "Can you always use tabs?",
+        "Keyword-only parameters everywhere\u2014always put `*,` first.", "Going forward, use `type` aliases.",
+        "Every CSS class needs the `tw-` prefix from now on.", "Remember that for future lookups.",
+        "以后回答一律用中文。", "提醒下，以后给 JSON 都用 4 空格缩进。", "记住以后别用双引号。", "从现在起每次回复都先写总结。",
+        "Never use `var` here.", "Use uv, never pip.", "从今以后回答都用中文。", "麻烦以后用中文回答。", "以後都用中文。",
+        "以后再也别用双引号。", "以后的回答都先写总结。",
+        "这个仓库的命令一律用 console 代码块。", "Desde ahora usa uv.", "D\u00e9sormais, r\u00e9ponds en fran\u00e7ais.",
+    ):
+        assert P.lasts(said), said
+    for said in (
+        "It always crashes on startup.", "You always forget the semicolon.", "The build always fails on Windows.",
+        "I restarted it, always the same error.", "Broken again, always getting a 500.", "Never mind, it works.",
+        "Never seen this error before.", "It worked, never failed.",
+        "Why does it always crash?", "What changes going forward?", "Keep it as a rule of thumb.",
+        "升级 Node 以后就报错。", "跑完测试以后再提交。", "以后再说。", "以后的版本会修吗？", "为什么请求一律返回 403？",
+        "Siempre falla en CI.", "The tests pass now.",
+    ):
+        assert not P.lasts(said), said
+
+
 def test_a_wish_that_says_nothing_the_user_wrote_is_not_used():
     """Live (Qwen3.5-4B): the turn question returned the wish "Speak French."
     for a user who wrote 'Always start your reply with "Yes, chef."'."""
@@ -347,6 +371,27 @@ def test_a_wish_that_says_nothing_the_user_wrote_is_not_used():
     assert P.own_words("Same thing without the comments.") == "Without the comments."
     assert P.own_words("Same thing but no em dashes please.") == "No em dashes please."
     assert P.own_words("Again, properly.") == ""
+    # Of several sentences, the first when it alone says the wish lasts: the
+    # rule, then the answer asked for again. Sentences in Chinese end at "。".
+    tldr = "以后所有回答第一行必须先给一句 `TL;DR: ` 开头的单行总结，再展开写正文。按这个格式重答一下。"
+    assert P.own_words(tldr) == "以后所有回答第一行必须先给一句 `TL;DR: ` 开头的单行总结，再展开写正文。"
+    assert P.own_words("Always add -sS to curl commands. Redo it.") == "Always add -sS to curl commands."
+    assert P.own_words("以后回答一律用中文。") == "以后回答一律用中文。"
+    # Where the rule is not first, or a later sentence says it too, which one
+    # is the wish is not known ("Keep that as a standing rule" points back).
+    assert P.own_words("We only use ruff here. Keep that as a standing rule and redo it.") == ""
+    assert P.own_words("配置都在 `configs/` 下。以后直接读 `configs/`，重新查一下。") == ""
+    assert P.own_words("以后都用中文。以后都简短一点。") == ""
+    # Nor when what follows adds to the rule or takes something out of it.
+    assert P.own_words("以后回答一律用中文。代码注释除外。") == ""
+    assert P.own_words("From now on answer in English. Code comments stay in Chinese.") == ""
+    assert P.own_words("以后回答一律用中文。不过报错信息不用改。") == ""
+    # What points back at the conversation says nothing in a later one.
+    for back in ("Never do that again.", "Always start your reply with that.", "以后都按这个写。", "以后一律照这个格式来。重写一遍。"):
+        assert P.own_words(back) == "", back
+    # Words that put off, describe or complain say nothing of lasting.
+    assert P.own_words("跑完测试以后再提交。重写一遍。") == ""
+    assert P.own_words("The tests always fail on Windows. Fix that.") == ""
     # A wish worded from the user's words stays as the model worded it,
     # also when the user said it in an earlier message of the conversation.
     chef = {"standing": "yes", "kind": "once", "wish": "Start every reply with 'Yes, chef.'"}

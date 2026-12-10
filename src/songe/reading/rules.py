@@ -197,7 +197,11 @@ DEICTIC = re.compile(
     r"|^[^,;]*\b(that|this|those|these)\W*$",
     re.I,
 )
-SENTENCES = re.compile(r"(?<=[.!?])\s+")
+# Where a sentence ends: after ". ", "! " or "? ", and after "。", "！" or "？",
+# which Chinese and Japanese follow with no space. Live (qwen3:4b-instruct,
+# 2026-12-10): "项目规定每个 Dockerfile ... 不要用 root 跑容器。重写一遍。" was one
+# sentence, and the note kept its "重写一遍。" (asked of that answer only).
+SENTENCES = re.compile(r"(?<=[.!?])\s+|(?<=[。！？])\s*(?=[^\s。！？」』”’）)\]])")
 
 
 # "When writing search algorithms, always measure the runtime": a condition,

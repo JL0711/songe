@@ -369,6 +369,18 @@ def test_the_users_own_rule_and_no_padding(config, store):
     assert quick.tidy("Can you drop the em dashes?") == "Can you drop the em dashes?"
 
 
+def test_a_note_keeps_the_dash_of_a_name_and_a_chinese_sentence_its_end():
+    """Live (qwen3:4b-instruct, 2026-12-10): "Prefix every CSS class name
+    with tw-." was the note "... with tw.", and a note in Chinese ended in
+    "重写一遍。."."""
+    assert quick.shorten("Prefix every CSS class name with tw-.") == "Prefix every CSS class name with tw-."
+    assert quick.shorten("Pass --fail-with-body -") == "Pass --fail-with-body."
+    said = "以后 JSON 一律 4 空格缩进，这是我们仓库的格式规范。重写一遍。"
+    assert quick.shorten(said) == "以后 JSON 一律 4 空格缩进，这是我们仓库的格式规范。"
+    assert quick.shorten("以后回答一律用中文") == "以后回答一律用中文。"
+    assert quick.shorten(quick.shorten(said)) == quick.shorten(said)
+
+
 def test_only_a_rule_shaped_sentence_of_the_users_counts(config, store):
     by_id = {
         "a": {"type": "correction", "text": "Please remove those comments. Never add comments to the code unless I ask for them."},

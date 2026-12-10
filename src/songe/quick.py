@@ -29,6 +29,7 @@ import unicodedata
 
 from .reading import store as reading
 from .reading.rules import (  # noqa: F401
+    CJK,
     DEICTIC,
     RULE_START,
     SENTENCES,
@@ -562,13 +563,23 @@ def shorten(text):
         cut = min((i for t in TAILS if (i := text.find(t, 25)) > 0), default=-1)
         if cut > 0:
             text = text[:cut]
-    text = text.rstrip(" ,.:-")
+    text = trimmed(text)
     if len(text.split()) < 6:
         # A cut that leaves a fragment ("Check that the program entry point")
         # is worse than a long lesson: keep the whole first sentence.
-        text = first.rstrip(" ,.:-")
-    # A user's own sentence can end as a question ("Can you drop the em dashes?").
-    return text if text.endswith(("?", "!")) else text + "."
+        text = trimmed(first)
+    # A user's own sentence can end as a question ("Can you drop the em dashes?"),
+    # or in Chinese ("。"), which a "." after it does not end again.
+    if text.endswith(("?", "!", "。", "！", "？")):
+        return text
+    return text + ("。" if CJK.fullmatch(text[-1:]) else ".")
+
+
+def trimmed(text):
+    """text without the marks it ends on, but with the dash of a name in it:
+    "Prefix every CSS class name with tw-." was a note "... with tw." (live,
+    qwen3:4b-instruct, 2026-12-10). A dash after a space is a mark."""
+    return re.sub(r"(?:[\s,.:]|(?<![\w-])-)+$", "", text)
 
 
 def tidy(text):

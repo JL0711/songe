@@ -394,6 +394,17 @@ def without_examples(wish, message):
     return wish if len(kept) == len(parts) else " ".join(kept)
 
 
+# The same in Chinese as rules.DEICTIC: words that mean nothing without the
+# conversation ("以后都按这个写。").
+POINTS_BACK = re.compile(r"[按照像][这這]|[这這][样樣种種么麼]|那[样樣种種]|上面|[刚剛]才")
+# A request for this answer again, or thanks, said after a wish ("重写一遍。",
+# "Please redo it."), that makes no exception to it ("代码注释除外。").
+AGAIN = re.compile(
+    r"^(?!.*(?:除|但|不过|不過|例外|\b(?:except|unless|but|only)\b)).*"
+    r"(?:重|再|改|修|更新|[谢謝]"
+    r"|\b(?:redo|retry|re-?(?:run|write|send|format|generate|check)|again|update|fix|change|correct|check|try|thanks|thank you)\b)",
+    re.I,
+)
 # A lead-in that only points back at the conversation: a note is read without it.
 BACK = re.compile(r"^(same thing|same|again)\b[\s,]*((but|and)\s+)?", re.I)
 
@@ -405,15 +416,28 @@ def own_words(message):
     that only point back at the conversation are left off: "Same thing
     without the comments." is noted as "Without the comments." (live: asked
     whether that note and "uv please." are one wish, the model read "same
-    thing" as uv and put both in one place of the prompt)."""
-    from .rules import SENTENCES
+    thing" as uv and put both in one place of the prompt).
 
-    own = " ".join(str(message).split())
-    if len(own) > 90 or len(SENTENCES.split(own)) != 1:
+    What says nothing without the conversation is no note either ("Never do
+    that again.", "以后都按这个写。"): the lesson question, shown the
+    conversation, words it.
+
+    Of several sentences, the first is the wish when it alone says the wish
+    lasts (lasts) and the others only ask for this answer again (AGAIN): "以后
+    回答一律第一行先写 TL;DR 总结。麻烦按这个格式重来。". A sentence in Chinese or
+    Japanese has no spaces between its words: it is more than one word when
+    it has more than a few characters."""
+    from .rules import CJK, DEICTIC, SENTENCES
+
+    sentences = SENTENCES.split(" ".join(str(message).split()))
+    if lasts(sentences[0]) and all(AGAIN.search(s) and not lasts(s) for s in sentences[1:]):
+        sentences = sentences[:1]
+    own = sentences[0] if len(sentences) == 1 else ""
+    if len(own) > 90 or DEICTIC.search(own) or POINTS_BACK.search(own):
         return ""
     rest = BACK.sub("", own)
     own = own if rest == own else rest[:1].upper() + rest[1:]
-    return own if len(own.split()) > 1 else ""
+    return own if len(own.split()) > 1 or len(CJK.findall(own)) > 3 else ""
 
 
 # A wish the user limits to now ("today only reply fast", "今天先别管 lint 了",
@@ -434,6 +458,42 @@ FROM_NOW = re.compile(
     r"|从今天|今天起|今天开始|以后|一直|每次|永远|오늘부터|항상|\b(desde hoy|siempre)\b",
     re.I,
 )
+# How a user says that a wish lasts beyond this turn. Many of the words also
+# describe, complain or put off, so each counts only where it asks for
+# something: "always" and "never" where a wish starts ("In this repo, always
+# add ...", not "it always crashes", "always the same error" or "never mind"),
+# "以后" at the start of a clause ("以后都用中文", not "升级 Node 以后就报错", after
+# the upgrade, or "以后再说", later). FROM_NOW is wider: it only takes back a
+# limit to now.
+LASTS = re.compile(
+    r"\b(?:from (?:now|today|tonight|here) on|for now on|going forward|standing rule|as a rule(?! of thumb)"
+    r"|remember (?:this|that) for)\b|(?:^|[.,;]\s*)starting (?:today|now)\b"
+    r"|(?:^|[.,;:!?\u2013\u2014]\s*|\s-\s|\bplease |\b(?:can|could|would|will) you (?:please )?)(?:always|never) "
+    r"(?!(?:mind|the|an?|again|been|had|got|seen|knew|will|would|did)\b|\w*[^s\W]s\b|\w*(?:[^e\W]ed|ing)\b)"
+    r"|[从從]今天起|今天起|[从從][现現]在(?:起|[开開]始)|[从從]今(?:以|往)?[后後]|一律|永[远遠](?:不要|[别別用要])"
+    r"|(?:^|[，。；！？、：,;:]\s*|[记記][住得]|[请請你您]|我[们們]|另外|[还還]有|麻[烦煩]|所以|希望)[以今][后後]"
+    r"(?!再(?![也不别別])|的(?![^，。；！？]{0,12}(?:都|一律|全部|必[须須]|[请請]|不要|[别別]))|可能|[会會]|[はの])"
+    r"|\b(?:de ahora en adelante|a partir de ahora|desde (?:hoy|ahora))\b"
+    r"|\b(?:d\u00e9sormais|dor\u00e9navant|\u00e0 partir de maintenant|ab jetzt|ab sofort|von jetzt an)\b"
+    r"|오늘부터|이제부터|앞으로는|今後は|これからは",
+    re.I,
+)
+# A question about something, which says nothing of a wish ("What changes
+# going forward?", "为什么请求一律返回 403？").
+ABOUT = re.compile(
+    r"^(?:so |and |but )?(?:why|what|how|when|where|who|which|does|did|is|are|was|were|has)\b[^?]*\?$"
+    r"|为什么|怎么|是不是|会不会",
+    re.I,
+)
+
+
+def lasts(sentence):
+    """Whether a sentence of the user's says that what it asks for lasts
+    (LASTS): the words by which own_words and turn_verdict take it for a
+    standing wish on its own, without the model."""
+    return LASTS.search(sentence) is not None and ABOUT.search(sentence) is None
+
+
 # A remark the user limits to this machine ("si falla por la db es normal en
 # esta maquina, ignora eso", "that's normal on this box") explains the work at
 # hand, like one limited to now. Live (Qwen3.8-27B, an agent session): it
