@@ -570,6 +570,32 @@ def test_words_the_user_put_in_quotation_marks_are_not_cut_off(store):
     assert wish["lesson"] == "Always start your reply with 'Yes, chef.'"
 
 
+@pytest.mark.parametrize("parts, texts", [
+    (["```bash\ndu -sh logs/*/\n```"], ["以后给终端命令一律用 ```console 代码块。按这个重发一下。"]),
+    (["按这个重发一下", "```bash\ndu -sh logs/*/\n```"], ["按这个重发一下"]),
+    (["以后给终端命令一律用 console 代码块", "按这个重发一下"], ["以后给终端命令一律用 console 代码块", "按这个重发一下"]),
+])
+def test_feedback_in_words_the_user_did_not_write_is_not_their_correction(store, parts, texts):
+    """Live (qwen3:4b-instruct, 2026-12-10): the split into parts gave the
+    agent's own answer, a bash command, as the user's correction, and the
+    lesson written about it ("always include a space between separate shell
+    commands") was a note in the prompt. Such a part stands for the whole
+    message when nothing else of it was feedback, and is left out when
+    something was. One that only lost a mark is still the user's."""
+
+    class Quoting(FakeReader):
+        async def ask(self, prompt, schema, name):
+            if name == "classify":
+                self.asked.append(name)
+                return {"parts": [{"says_something_is_wrong": True, "kind": "feedback", "type": "correction",
+                                   "text": text} for text in parts]}
+            return await super().ask(prompt, schema, name)
+
+    record_session(store, reply_text="以后给终端命令一律用 ```console 代码块。按这个重发一下。")
+    read(store, Quoting())
+    assert [s["text"] for s in reading.signals(store) if s["type"] == "correction"] == texts
+
+
 def test_what_the_turn_was_is_kept_with_its_signals(store):
     record_session(store, reply_text="make it shorter")
 
@@ -1073,7 +1099,7 @@ async def test_quick_dream_reads_then_puts_the_lessons_in_the_prompt(config, sto
     registry.migrate(config, store)
     registry.observe(config, store, "learner")
     registry.set_learning(store, "learner", "all")
-    record_session(store)
+    record_session(store, reply_text="No, you changed the wrong file. Always keep the old entry point working.")
     learner = store.scoped("learner")
     # The user stated a rule; the served model consolidates the candidates.
     monkeypatch.setitem(ANSWERS, "classify", {"parts": [{

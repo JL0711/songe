@@ -336,11 +336,33 @@ class Session:
                     "classify",
                 )
                 parts = [p for p in answer.get("parts") or [] if isinstance(p, dict)]
+                heard, unheard = [], []
                 for p in parts:
                     # A part is the user's exact words: with their own marks again.
                     at = in_json(e["text"]).find(p["text"]) if isinstance(p.get("text"), str) and p["text"] else -1
                     if at >= 0:
                         p["text"] = e["text"][at : at + len(p["text"])]
+                    (unheard if at < 0 and p.get("text") and p.get("kind") == "feedback" else heard).append(p)
+                if unheard:
+                    # Feedback in words the user did not write. Live
+                    # (qwen3:4b-instruct, 2026-12-10): the agent's own answer,
+                    # a bash command, came back as the user's correction, and
+                    # the lesson written about it ("always include a space
+                    # between separate shell commands") was a note in the
+                    # prompt. It stands for the whole message when nothing else
+                    # of the message is feedback. When something is, it is left
+                    # out, unless only a mark or a word of it is not the user's
+                    # (of 23 such parts that night, 4 were not word for word: one
+                    # had lost its backticks, and half the words of the other
+                    # three were the model's).
+                    if any(p.get("kind") == "feedback" for p in heard):
+                        from ..quick import _tokens
+
+                        mine, words = set(_tokens(e["text"])), lambda p: set(_tokens(p["text"]))
+                        made_up = [p for p in unheard if len(words(p) & mine) < 0.8 * len(words(p))]
+                        parts = [p for p in parts if p not in made_up]
+                    else:
+                        parts = heard + [unheard[0] | {"text": e["text"]}]
                 # What the turn is, judged on its own: a standing wish about
                 # how this user wants things, a change wanted once, new work,
                 # or a reaction. A standing wish the split above did not read
