@@ -1138,3 +1138,70 @@ def test_an_approval_folded_with_a_wish_does_not_stop_the_quick_dream():
                  for text in ("Thanks.", "Right.")]
     text, own, count = quick.joined([wish, *approvals])
     assert text == "Run tests with make test MODULE=<name>." and count == 1
+
+
+def test_a_place_keeps_its_wordings_whole():
+    """A place joined at the character ended in "...with exactly three bul"
+    in a live prompt: it keeps the wordings that fit, each whole."""
+    def said(sid, revision, lesson):
+        return {"id": sid, "type": "correction", "source": "user", "revision": revision, "lesson": lesson, "text": "x"}
+
+    first, second, third = (f"Keep {' '.join(f'w{i}t{k}' for k in range(23))} here." for i in range(3))
+    assert len(f"{third} {second} {first}") > quick.LESSON_CHARS >= len(f"{third} {second}")
+    text, own, count = quick.joined([said("a", 1, first), said("b", 2, second), said("c", 3, third)])
+    assert text == f"{third} {second}" and count == 3
+    assert quick.clipped("One two three. Four five six seven", 20) == "One two three."
+    assert quick.clipped("alpha beta gamma delta epsilon", 20) == "alpha beta gamma"
+
+
+def test_every_place_first_has_its_newest_wording_in_the_prompt(config, store):
+    """Live (qwen3:4b-instruct, 2026-12-09): places that joined several notes,
+    each taken whole, filled the prompt (6 notes used 1,150 of its 1,200
+    characters), and 2 of 15 new rules were in it."""
+    def wording(place, j):
+        return f"Keep {' '.join(f'p{place}w{j}t{k}' for k in range(12))} here."
+
+    same, revision = {}, 0
+    for place in range(4):
+        for j in range(3):
+            revision += 1
+            noted(store, f"p{place}-{j}", f"s{place}-{j}", wording(place, j), revision=revision)
+            if j:
+                same[f"p{place}-{j}"] = f"p{place}-0"
+    store.set(reading.SAME, same)
+    singles = [f"Start {' '.join(f'n{i}t{k}' for k in range(8))} now." for i in range(3)]
+    for i, single in enumerate(singles):
+        noted(store, f"n{i}", f"t{i}", single, revision=100 + i)
+    # Whole, the four places alone would leave no room for one more note.
+    assert 4 * len(" ".join(wording(0, j) for j in range(3))) + len(singles[0]) > quick.PROMPT_CHARS
+    result = quick.quick_dream(store, config, now=1.0)
+    texts = [lesson["text"] for lesson in quick.active(store)]
+    assert len(texts) == 7 and set(singles) <= set(texts)
+    assert all(any(t.startswith(wording(place, 2)) for t in texts) for place in range(4))
+    assert sum(len(t) for t in texts) <= quick.PROMPT_CHARS
+    # Published, the same places stay as they are.
+    assert quick.quick_dream(store, config, now=2.0)["version"] == result["version"]
+
+
+def test_notes_naming_different_code_are_not_asked_to_be_one_wish(config, store):
+    tw, configs = "Prefix every CSS class name with tw-.", "Use configs/<file> path for all configuration reads."
+    noted(store, "a1", "a", tw, revision=1)
+    noted(store, "c1", "b", configs, revision=2)
+    reader = Folding(same={configs: [1]}, one_wish={(tw, configs)})
+    assert asyncio.run(reading.fold_same(store, reader)) == 0 and reader.pairs == []
+    again = "Use the tw- prefix for every CSS class from now on."
+    noted(store, "a2", "c", again, revision=3)
+    reader = Folding(same={again: [1]}, one_wish={(tw, again)})
+    assert asyncio.run(reading.fold_same(store, reader)) == 1
+
+
+def test_a_wording_is_shown_once_in_the_prompt(config, store):
+    """Live: "Answer in Chinese." was a place of its own and the first
+    wording of another; each place showing its newest, it was there twice."""
+    kept = [{"id": "k1", "text": "Answer in Chinese.", "signals": ["a1"], "added_at": 0.0, "rule": False}]
+    merged = [{"text": "Answer in Chinese. Use Markdown tables.", "signals": ["b1", "b2"], "joined": True,
+               "parts": ["Answer in Chinese.", "Use Markdown tables."]}]
+    quick.quick_dream(store, config, merged=merged, kept=kept)
+    (lesson,) = quick.active(store)
+    assert lesson["text"] == "Answer in Chinese. Use Markdown tables."
+    assert set(lesson["signals"]) == {"a1", "b1", "b2"} and lesson["count"] == 3

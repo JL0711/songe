@@ -93,6 +93,55 @@ def similar(a, b):
     return bool(x and y) and len(x & y) / len(x | y) >= SIMILAR
 
 
+def code_names(text):
+    """The names of code a note holds, lowercased: words with a path, flag or
+    name mark in them (configs/, tw-, re.VERBOSE, FF_, -sS), cut before a
+    placeholder ("configs/<file>" names configs/)."""
+    found = set()
+    for word in re.findall(r"[A-Za-z0-9_./:@$<>*=-]+", str(text or "").lower()):
+        word = re.split(r"[<*]", word.strip(".,;:!?'\"`"))[0]
+        if re.search(r"[a-z0-9]", word) and re.search(r"[/_.:@$=-]", word) and word.strip(".") not in ("e.g", "i.e"):
+            found.add(word)
+    return found
+
+
+def apart(a, b):
+    """Whether two notes each name code of their own and none of the
+    other's: two wishes, whatever a model says. Live (qwen3:4b-instruct,
+    2026-12-09): asked both ways round, the model took "Prefix every CSS
+    class name with tw-." and "Use configs/<file> path for all configuration
+    reads." for one wish, and one place of the prompt held both."""
+    na, nb = code_names(a), code_names(b)
+    la, lb = str(a).lower(), str(b).lower()
+    return bool(na and nb) and not any(n in lb for n in na) and not any(n in la for n in nb)
+
+
+def clipped(text, limit):
+    """text within limit characters, cut at the end of a sentence (or else of
+    a word), never inside one: a cut at the character left "...with exactly
+    three bul" in a live prompt."""
+    text = " ".join(str(text or "").split())
+    if len(text) <= limit:
+        return text
+    cut = text[: limit + 1]
+    end = max(cut.rfind(". "), cut.rfind("! "), cut.rfind("? "), cut.rfind("。"), cut.rfind("！"), cut.rfind("？"))
+    if end >= limit // 2:
+        return cut[: end + 1].rstrip()
+    space = cut.rfind(" ")
+    return (cut[:space] if space > limit // 2 else text[:limit]).rstrip(" ,;:")
+
+
+def fitting(parts, limit):
+    """The wordings of a place that fit in limit characters together, each
+    whole, in their order (the most recent first); the first one cut at a
+    sentence or a word when not even it fits."""
+    out = []
+    for part in parts:
+        if len(" ".join([*out, part])) <= limit:
+            out.append(part)
+    return out or ([clipped(parts[0], limit)] if parts else [])
+
+
 def state(store):
     return store.get(KEY) or {"version": 0, "updated_at": None, "lessons": [], "removed": []}
 
@@ -241,8 +290,16 @@ def joined(signals):
     own sentences as they are. No wording is chosen over another: asked which
     of two notes says more, the served model could not tell (Qwen3.5-4B: 29
     of 42 pairs right), so "Use metric units." does not replace "Use Celsius,
-    not Fahrenheit.", it stands beside it in one place. Returns (the text,
-    whether any wording is the user's own, how many wordings)."""
+    not Fahrenheit.", it stands beside it in one place. A place holds the
+    wordings that fit in LESSON_CHARS, each whole (fitting). Returns (the
+    text, whether any wording is the user's own, how many wordings)."""
+    parts, own = wordings_of(signals)
+    return " ".join(fitting(parts, LESSON_CHARS)), own, len(parts)
+
+
+def wordings_of(signals):
+    """(each wording of signals noted as one wish, once, the most recent
+    first; whether any is the user's own sentence): see joined."""
     parts, own = [], False
     for s in sorted(signals, key=lambda s: s.get("revision") or 0, reverse=True):
         text, rule = wording(s)
@@ -254,7 +311,7 @@ def joined(signals):
         if not any(normal(text) == normal(part) or similar(text, part) for part in parts):
             parts.append(text if text[-1:] in ".!?。！？" else text + ".")
             own = own or rule
-    return " ".join(parts)[:LESSON_CHARS].rstrip(), own, len(parts)
+    return parts, own
 
 
 def admitted(store, min_sessions=None, without=(), fits=suitable):
@@ -313,9 +370,10 @@ def admitted(store, min_sessions=None, without=(), fits=suitable):
         if c.get("rule") and len({normal(wording(by_id[i])[0]) for i in c["signals"]}) > 1:
             # Said with several values: the value is not part of the rule.
             c["text"] = unset(c["text"])
-        text, own, wordings = joined([by_id[i] for i in c["signals"]])
-        if wordings > 1 and any(i in same for i in c["signals"]):
-            c.update(text=text, rule=own, joined=True)
+        parts, own = wordings_of([by_id[i] for i in c["signals"]])
+        if len(parts) > 1 and any(i in same for i in c["signals"]):
+            parts = fitting(parts, LESSON_CHARS)
+            c.update(text=" ".join(parts), rule=own, joined=True, parts=parts)
     # A lesson the user removed does not return under another of its wordings.
     clusters = [c for c in clusters if not (c.get("joined") and any(similar(c["text"], r) for r in removed))]
     # A standing preference read as "always" enters the prompt
@@ -599,11 +657,15 @@ def quick_dream(store, config, now=None, merged=None, kept=None):
     pool = []
     for lesson in kept or []:
         said = [by_id[sid] for sid in lesson["signals"] if sid in by_id]
+        parts = None
         if said and (lesson.get("joined") or any(s["id"] in same for s in said)):
-            # One wish noted in several ways: the place keeps each wording.
-            text, own, wordings = joined(said)
+            # One wish noted in several ways: the place keeps each wording
+            # that fits, whole (redacted first: see below).
+            every, own = wordings_of(said)
+            parts = fitting([redact_secrets(part) for part in every], LESSON_CHARS)
+            text = " ".join(parts)
             lesson = {k: v for k, v in lesson.items() if k != "joined"} | {"rule": own}
-            lesson |= {"joined": True} if wordings > 1 else {}
+            lesson |= {"joined": True} if len(every) > 1 else {}
         elif lesson.get("rule"):
             text = lesson["text"]
         else:
@@ -616,16 +678,18 @@ def quick_dream(store, config, now=None, merged=None, kept=None):
             text = tidy(short_of(shorts[0]) if shorts else lesson["text"])
         # A key or password the user pasted is never a note in the prompt
         # (signals read before Reading redacted them can still hold one).
-        pool.append(lesson | {"text": redact_secrets(text), "count": len(lesson["signals"])})
+        text = redact_secrets(text)
+        pool.append(lesson | {"text": text, "parts": parts or [text], "count": len(lesson["signals"])})
     for c in merged or []:
         if c.get("joined"):
-            pool.append({"text": redact_secrets(c["text"]), "signals": c["signals"], "count": len(c["signals"]),
-                         "rule": bool(c.get("rule")), "joined": True})
+            parts = fitting([redact_secrets(part) for part in c.get("parts") or [c["text"]]], LESSON_CHARS)
+            pool.append({"text": " ".join(parts), "parts": parts, "signals": c["signals"],
+                         "count": len(c["signals"]), "rule": bool(c.get("rule")), "joined": True})
             continue
         rule = c["text"] if c.get("rule") else user_rule(by_id, c["signals"])
         # Redacted before the cut below, which could leave half a key.
-        text = redact_secrets(rule or tidy(c["text"]))
-        pool.append({"text": text[:LESSON_CHARS].rstrip(), "signals": c["signals"],
+        text = clipped(redact_secrets(rule or tidy(c["text"])), LESSON_CHARS)
+        pool.append({"text": text, "parts": [text], "signals": c["signals"],
                      "count": len(c["signals"]), "rule": bool(rule)})
     # The user's own wording wins over any read or tidied text (lessons.edit).
     from .lessons import choices
@@ -634,7 +698,7 @@ def quick_dream(store, config, now=None, merged=None, kept=None):
     for lesson in pool:
         mine = next((edits[sid] for sid in lesson["signals"] if sid in edits), None)
         if mine:
-            lesson.update(text=mine, rule=True, edited=True)
+            lesson.update(text=mine, parts=[mine], rule=True, edited=True)
     # One lesson per sentence: the same text twice is one lesson.
     unique = {}
     for lesson in pool:
@@ -650,12 +714,40 @@ def quick_dream(store, config, now=None, merged=None, kept=None):
     # The user's own rules first, then the most recurrent, before the cut;
     # published ones win a tie.
     pool.sort(key=lambda lesson: (not lesson.get("rule"), -lesson["count"]))
-    lessons, used, taken = [], 0, set()
+    # Each place first has its newest wording, and the other wordings of a
+    # place follow while there is room. Taken whole, places of many wordings
+    # (other wishes among them, which a small model took for the same one)
+    # filled the prompt: live (qwen3:4b-instruct, 2026-12-09), 6 notes used
+    # 1,150 of the 1,200 characters, three of them such places cut at
+    # LESSON_CHARS, and 2 of 15 new rules were in the prompt. A wording
+    # another place already shows is not shown twice (live: "Answer in
+    # Chinese." alone, and first of a place of several).
+    def key(part):
+        return normal(part) or part
+
+    chosen, used, seen = [], 0, {}
     for c in pool[: config.prompt_lessons]:
-        text = c["text"]
-        if used + len(text) > PROMPT_CHARS and lessons:
+        every = c.get("parts") or [c["text"]]
+        parts = [part for part in every if key(part) not in seen]
+        if not parts:
+            # All of it is shown by another place: its notes count there.
+            home = seen[key(every[0])]
+            home["signals"] = list(dict.fromkeys(home["signals"] + c["signals"]))
             continue
-        used += len(text)
+        if used + len(parts[0]) > PROMPT_CHARS and chosen:
+            continue
+        used += len(parts[0])
+        seen[key(parts[0])] = c
+        chosen.append((c, parts, [parts[0]]))
+    for c, parts, shown in chosen:
+        for part in parts[1:]:
+            if key(part) not in seen and used + 1 + len(part) <= PROMPT_CHARS:
+                shown.append(part)
+                seen[key(part)] = c
+                used += 1 + len(part)
+    lessons, taken = [], set()
+    for c, _, shown in chosen:
+        text = " ".join(shown)
         old = c if c.get("id") else next((lesson for lesson in current["lessons"] if lesson["id"] not in taken
                                          and (similar(text, lesson["text"])
                                               or set(lesson["signals"]) & set(c["signals"]))), None)

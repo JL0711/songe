@@ -404,9 +404,14 @@ SAME = "same_notes"
 
 
 async def one_wish(reader, a, b):
-    """Whether the model takes notes a and b for one wish, shown in this order."""
+    """Whether the model takes notes a and b for one wish, shown in this order.
+    Two notes that each name code of their own and none of the other's are
+    not asked about (quick.apart)."""
+    from .. import quick
     from . import prompts as P
 
+    if quick.apart(a, b):
+        return False
     sure = await reader.ask(P.SAME_WISH.format(a=a, b=b), P.SAME_WISH_SCHEMA, "same_wish")
     return isinstance(sure, dict) and sure.get("kind") == "same"
 
