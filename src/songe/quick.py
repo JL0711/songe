@@ -33,6 +33,7 @@ from .reading.rules import (  # noqa: F401
     DEICTIC,
     RULE_START,
     SENTENCES,
+    content_words,
     rule_sentence,
     stated_sentence,
 )
@@ -97,11 +98,13 @@ def similar(a, b):
 def code_names(text):
     """The names of code a note holds, lowercased: words with a path, flag or
     name mark in them (configs/, tw-, re.VERBOSE, FF_, -sS), cut before a
-    placeholder ("configs/<file>" names configs/)."""
+    placeholder ("configs/<file>" names configs/). A dash inside a word is no
+    mark: "4-space" and "non-root" are English."""
     found = set()
     for word in re.findall(r"[A-Za-z0-9_./:@$<>*=-]+", str(text or "").lower()):
         word = re.split(r"[<*]", word.strip(".,;:!?'\"`"))[0]
-        if re.search(r"[a-z0-9]", word) and re.search(r"[/_.:@$=-]", word) and word.strip(".") not in ("e.g", "i.e"):
+        mark = re.search(r"[/_.:@$=]|^-|-$", word)
+        if mark and re.search(r"[a-z0-9]", word) and word.strip(".") not in ("e.g", "i.e", "and/or"):
             found.add(word)
     return found
 
@@ -115,6 +118,58 @@ def apart(a, b):
     na, nb = code_names(a), code_names(b)
     la, lb = str(a).lower(), str(b).lower()
     return bool(na and nb) and not any(n in lb for n in na) and not any(n in la for n in nb)
+
+
+# Languages and formats a note can be about, and their short names (related).
+LANGUAGES = frozenset(
+    "python javascript typescript java kotlin swift golang rust ruby php perl scala lua dart bash zsh powershell"
+    " sql html css scss json yaml toml xml markdown dockerfile".split()
+)
+LANGUAGE_NAMES = {"js": "javascript", "ts": "typescript", "py": "python", "yml": "yaml", "md": "markdown"}
+
+
+def languages(text):
+    """The languages and formats a note names (LANGUAGES), lowercased."""
+    words = (LANGUAGE_NAMES.get(w, w) for w in re.findall(r"[a-z]+", str(text or "").lower()))
+    return {w for w in words if w in LANGUAGES}
+
+
+def related(a, b):
+    """Whether two notes can be one wish by what they name.
+
+    When both name a language, one language is in both. When either names
+    code (code_names), the other says that name or a word of it
+    ("ENTRYPOINT/CMD" and "CMD or ENTRYPOINT"); one that names no code may
+    say three other words of it instead ("Use the configured directory for
+    configuration files." and "Read configuration files from the configs/
+    directory."). Notes that name neither are for the model to tell ("Use
+    metric units." and "Use Celsius, not Fahrenheit.").
+
+    Live (qwen3:4b-instruct, 2026-12-10): asked both ways round, the model
+    folded 14 notes into 9 places, and 4 of the places then stood for two
+    rules: "Use re.VERBOSE flag for all Python regular expressions." held
+    "For contrast responses in Python: use Markdown tables.", and "Use const
+    fn = (...) => arrow function syntax for all JavaScript functions." held
+    "Use single quotes for all string literals in Python code.". apart only
+    tells two notes that both name code."""
+    la, lb = str(a or "").lower(), str(b or "").lower()
+    ga, gb = languages(la), languages(lb)
+    if ga and gb and not ga & gb:
+        return False
+    na, nb = code_names(la), code_names(lb)
+    names = na | nb | {w for name in na | nb for w in re.split(r"[^a-z0-9]+", name) if len(w) > 1}
+    return (
+        not names
+        or any(said_in(w, la) and said_in(w, lb) for w in names)
+        or not (na and nb) and len(content_words(la) & content_words(lb)) >= 3
+    )
+
+
+def said_in(word, text):
+    """Whether text holds word (a name of code, in Latin letters) as a word
+    of its own, not inside a longer one; Chinese around it is no part of it
+    ("直接读configs/目录")."""
+    return re.search(rf"(?<![A-Za-z0-9_-]){re.escape(word)}(?![A-Za-z0-9_-])", text) is not None
 
 
 def clipped(text, limit):

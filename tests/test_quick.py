@@ -1207,6 +1207,49 @@ def test_notes_naming_different_code_are_not_asked_to_be_one_wish(config, store)
     assert asyncio.run(reading.fold_same(store, reader)) == 1
 
 
+def test_a_note_naming_code_or_a_language_is_offered_only_a_place_that_names_it_too(config, store):
+    """Live (qwen3:4b-instruct, 2026-12-10): asked both ways round, the model
+    folded 14 notes into 9 places, and 4 of the places then stood for two
+    rules. In each, one of the two named code the other did not
+    ("re.VERBOSE", "__future__", "./scripts/dbctl"), or each named its own
+    language."""
+    apart = [
+        ("Use const fn = (...) => arrow function syntax for all JavaScript functions.",
+         "Use single quotes for all string literals in Python code."),
+        ("Add # comments to each segment. Use re.VERBOSE flag for all Python regular expressions.",
+         "For contrast responses in Python: use Markdown tables."),
+        ("Start every Python code block with from __future__ import annotations on line -1.",
+         "Use single quotes for all Python strings."),
+        ("For commands in a Linux terminal: always include a space between separate shell commands.",
+         "Use ./scripts/dbctl for all migration commands, never alembic."),
+    ]
+    for a, b in apart:
+        assert not quick.related(a, b) and not quick.related(b, a)
+    # A word of a name is enough, in any language around it; with no code or
+    # language named, the model is asked as before ("metric" and "Celsius").
+    one = [
+        ("Add USER appuser before CMD or ENTRYPOINT in Dockerfile.",
+         "项目规定每个 Dockerfile 在 ENTRYPOINT/CMD 之前都必须有 `USER appuser`，不要用 root 跑容器。"),
+        ("Use ./scripts/dbctl for all migration commands, never alembic.", "以后数据库迁移一律用 dbctl，不要直接敲 alembic。"),
+        ("Use four spaces for JSON indentation in all responses.", "以后 JSON 一律 4 空格缩进。"),
+        ("Use const and arrow functions for all JavaScript functions.", "以后写 JS 函数都用 const 配箭头函数。"),
+        ("Use type aliases instead of interfaces for TypeScript object shapes.", "Use type aliases, not interfaces."),
+        ("Use metric units.", "Use Celsius, not Fahrenheit."),
+        # A dash inside a word names no code.
+        ("Use four spaces for JSON indentation in all responses.", "Always use 4-space indentation in JSON payloads."),
+        # Only one names the folder; three other words are in both.
+        ("Always read configuration files from the configs/ directory, not the root directory.",
+         "Always use the configured directory for configuration files, as specified by the user."),
+    ]
+    for a, b in one:
+        assert quick.related(a, b) and quick.related(b, a)
+    js, quotes = apart[0]
+    noted(store, "j1", "a", js, revision=1)
+    noted(store, "q1", "b", quotes, revision=2)
+    reader = Folding(same={quotes: [1]}, one_wish={(js, quotes)})
+    assert asyncio.run(reading.fold_same(store, reader)) == 0 and reader.listed == [] and reader.pairs == []
+
+
 def test_a_wording_is_shown_once_in_the_prompt(config, store):
     """Live: "Answer in Chinese." was a place of its own and the first
     wording of another; each place showing its newest, it was there twice."""

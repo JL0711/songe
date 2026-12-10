@@ -421,7 +421,8 @@ async def fold_same(store, reader):
     conversation, "Celsius please, I don't think in Fahrenheit." in the next.
     Each becomes a note, and the ten places of the prompt fill up with three
     habits. Each note for the prompt is shown to the model with the notes
-    before it (which could be the same wish?), and each one named is shown
+    before it that name no other code or language (quick.related) (which
+    could be the same wish?), and each one named is shown
     again with it alone, both ways round (one wish, noted twice?). A note
     that repeats an earlier one both times is folded into it: both count for
     one lesson (how often it
@@ -445,9 +446,11 @@ async def fold_same(store, reader):
             home = next((g for g in groups if any(quick.normal(text) == quick.normal(t) for t in g["said"])
                          or not rule and not g["rule"] and quick.similar(text, g["text"])), None)
             # A place holds what fits in one lesson, each wording whole: a
-            # group with no room for this one is not offered.
+            # group with no room for this one is not offered, nor one whose
+            # wordings name other code or another language (quick.related).
             shown = [] if home else [
                 g for g in groups if len(". ".join([*g["said"], text])) < quick.LESSON_CHARS
+                and any(quick.related(t, text) for t in g["said"])
             ][-SHOWN:]
             named = []
             if shown:
