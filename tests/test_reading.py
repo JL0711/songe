@@ -238,6 +238,37 @@ def test_an_example_of_the_question_pasted_back_is_not_the_users_wish():
     assert P.turn_verdict({"standing": "yes", "kind": "once", "wish": "Use metric units."}, "everything in metric")[0] == "lasting"
 
 
+def test_the_questions_examples_pasted_before_a_wish_are_left_out():
+    """Live (qwen3:4b-instruct, 2026-12-09): asked about messages in Chinese,
+    the model began 18 of 30 wishes with the question's own examples, and five
+    rules became the one note "Answer in Chinese."."""
+    from songe.reading import prompts as P
+
+    def verdict(wish, message):
+        return P.turn_verdict({"standing": "yes", "kind": "once", "wish": wish}, message)
+
+    docker = "以后所有 Dockerfile 在启动命令前一律加上 `USER appuser` 切非 root 用户。改一下。"
+    pasted = "Answer in Chinese. Keep answers short. Use plain text, no LaTeX. Use USER appuser in all Dockerfiles."
+    assert verdict(pasted, docker) == ("lasting", "Use USER appuser in all Dockerfiles.")
+    # Nothing but the examples (a scope put first is no different): no wish of
+    # the user's, so the turn waits like a change wanted once.
+    tldr = "以后回答一律第一行先写 `TL;DR: ` 一句话结论，再往下展开。麻烦按这个格式重来。"
+    assert verdict("Answer in Chinese.", tldr) == ("once", "")
+    js = "这个项目里写 JS 函数一律用箭头函数，不要用 function 关键字。"
+    assert verdict("For code: answer in Chinese. Keep answers short. Use plain text, no LaTeX.", js) == ("once", "")
+    # In English too.
+    curl = "Always add `-sS` and `--fail-with-body` to curl commands going forward."
+    assert verdict("Keep answers short. Always add -sS and --fail-with-body to curl commands.", curl) == (
+        "lasting", "Always add -sS and --fail-with-body to curl commands.")
+    # What the user did ask for stays, said in any of these words.
+    assert verdict("Answer in Chinese.", "请用中文回答") == ("lasting", "Answer in Chinese.")
+    assert verdict("Answer in Chinese. Keep answers short.", "以后都用中文回答，简短一点") == (
+        "lasting", "Answer in Chinese. Keep answers short.")
+    assert verdict("Use plain text, not LaTeX.", "no latex please, plain text from now on") == (
+        "lasting", "Use plain text, not LaTeX.")
+    assert verdict("Use tabs, not spaces.", "I prefer tabs, not spaces") == ("lasting", "Use tabs, not spaces.")
+
+
 def test_a_wish_limited_to_now_is_not_a_standing_wish():
     from songe.reading import prompts as P
 

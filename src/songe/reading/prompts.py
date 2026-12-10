@@ -343,6 +343,56 @@ def scoped(note, about):
 # through: "请用中文回答" asks for Chinese without the word.
 TURN_EXAMPLE_NAMES = ("chinese", "polars", "pandas", "jquery", "linux")
 
+# The question's own examples, pasted back sentence by sentence in front of
+# the user's wish. Live (qwen3:4b-instruct, 4-bit, 60 conversations with a
+# standing rule each, 2026-12-09): "以后所有 Dockerfile 在启动命令前一律加上
+# `USER appuser` 切非 root 用户" became "Answer in Chinese. Keep answers short.
+# Use plain text, no LaTeX. Use USER appuser in all Dockerfiles."; 18 of 30
+# wishes read from Chinese messages began so, 1 of 22 from English ones. The
+# check above lets every message not in Latin letters through, and a note is
+# cut to its first sentence (quick.shorten): five rules became the one note
+# "Answer in Chinese.". Such a sentence stays only when the message says it,
+# in one of these words (a message not in Latin letters asks for Chinese
+# without the word "Chinese").
+_CHINESE = r"chinese|中文|汉语|漢語|华语|華語|普通话|普通話|国语|國語|中国语|中國語|中国語|중국어|китайск"
+_PLAIN = r"latex|plain text|纯文本|純文本|プレーンテキスト|일반 텍스트|公式"
+TURN_EXAMPLES = {
+    "answer in chinese": _CHINESE,
+    "reply in chinese": _CHINESE,
+    "keep answers short": r"short|brief|concise|terse|简短|簡短|简洁|簡潔|精简|精簡|短|짧|간단|кратк",
+    "keep answers to two or three sentences": r"sentence|两三句|兩三句|三句|两句|兩句|二、三文|두세|문장|предложени",
+    "no emojis": r"emoji|表情|絵文字|이모지|эмодзи",
+    "plain text no latex": _PLAIN,
+    "plain text not latex": _PLAIN,
+    "tabs not spaces": r"\btabs?\b|制表|缩进|縮進|タブ|탭|табуляц",
+    "no jquery": r"jquery",
+    "polars not pandas": r"polars|pandas",
+    "i use linux": r"linux",
+    "i like a dark look": r"dark|深色|暗色|夜间|夜間|ダーク|다크|тёмн|темн",
+}
+
+
+def turn_example(sentence):
+    """The question's example (TURN_EXAMPLES) a sentence of a wish repeats, or
+    None: "For code: answer in Chinese." and "Use plain text, no LaTeX." do."""
+    core = re.sub(r"^for [^:]{1,80}:\s*", "", str(sentence).strip().lower())
+    core = " ".join(re.sub(r"[^\w\s]", " ", core).split())
+    core = re.sub(r"^(always|please)\s+", "", core)
+    core = re.sub(r"^use\s+", "", core)
+    return core if core in TURN_EXAMPLES else None
+
+
+def without_examples(wish, message):
+    """The wish without its sentences that only repeat the question's own
+    examples while the user's message does not say them; the wish as it is
+    when it has none."""
+    from .rules import SENTENCES
+
+    parts = [p for p in SENTENCES.split(str(wish or "").strip()) if p.strip()]
+    kept = [p for p in parts
+            if not ((key := turn_example(p)) and not re.search(TURN_EXAMPLES[key], str(message), re.I))]
+    return wish if len(kept) == len(parts) else " ".join(kept)
+
 
 # A lead-in that only points back at the conversation: a note is read without it.
 BACK = re.compile(r"^(same thing|same|again)\b[\s,]*((but|and)\s+)?", re.I)
@@ -486,6 +536,10 @@ def turn_verdict(answer, message="", earlier=""):
     if now_only(message, str(answer.get("wish") or "")):
         return "task", ""
     wish, said = " ".join(str(answer.get("wish") or "").split()), message.lower()
+    own = without_examples(wish, message)
+    if wish and not own:
+        return kind, ""  # nothing but the question's own examples, pasted back
+    wish = own
     if said.isascii() and any(name in wish.lower() and name not in said for name in TURN_EXAMPLE_NAMES):
         return kind, ""
     if not 12 <= len(wish) <= 140:
