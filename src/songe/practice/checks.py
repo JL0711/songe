@@ -293,14 +293,21 @@ async def changes(row, signal, reader, *, agent=False):
     if shown(after) == "(nothing)" or whole(before) == whole(after):
         return False, why | {"changes": "same"}, taught
     if agent:
-        from .walk import is_the_step
+        from .walk import is_the_step, where_due
 
         # Only what each does at the step the lesson is about is compared: an
         # answer that is still looking around says nothing about how it does
         # that step (live: kept because the teacher committed and the student
         # had not yet, dropped because the teacher looked at the log first).
+        # The student's other way of doing it is the mistake the lesson is
+        # about, not a look around: the command the lesson says not to use, or
+        # a reply that ends the turn without the step (live, qwen3:4b-instruct,
+        # 2026-12-09: the teacher ran ./scripts/dbctl history, the student said
+        # alembic was missing and stopped, and the only tool scene of 24 that
+        # was walked to its step was dropped here).
         intended = (row["scene"].get("right_steps") or [{}])[-1]
-        if not (is_the_step(plain, intended) and is_the_step(taught, intended)):
+        said = f"{signal.get('lesson') or ''}\n{signal.get('text') or ''}"
+        if not (is_the_step(taught, intended) and where_due(plain, intended, said)):
             return False, why | {"changes": "not both at the step"}, taught
     # The user's own words when there are any: the lesson is a model's
     # reading of them, and a 4B reader's can miss the point ("Just the code."

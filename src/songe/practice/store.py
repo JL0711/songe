@@ -24,7 +24,7 @@ from ..redact import redact_secrets_value
 from . import prompts as P
 from .checks import check
 from .frame import build_path, build_scene, frame_from_request, walked
-from .walk import walk
+from .walk import to_lesson_step, walk
 
 logger = logging.getLogger(__name__)
 
@@ -227,6 +227,10 @@ async def write_one(store, reader, signal, variant, request, items, lessons, wor
         examples=json.dumps(P.TEMPLATE),
     )
     scene = await reader.ask(prompt, P.scene_schema(request.get("tools"), tools), "dream", temperature=0.8, max_tokens=4000)
+    # Its right steps end at the step the lesson is about, not at what the
+    # writer added after it (a commit, an empty step: practice/walk).
+    said = f"{signal.get('lesson') or ''}\n{signal.get('text') or ''}"  # the user's own words name it too
+    scene, cut = (scene, 0) if "error" in scene else to_lesson_step(scene, said)
     row = {
         "id": f"{signal['id']}#v{variant}",
         "signal_id": signal["id"],
@@ -236,6 +240,8 @@ async def write_one(store, reader, signal, variant, request, items, lessons, wor
         "scene": scene,
         "teacher_note": P.teacher_note(signal),
     }
+    if cut:
+        row["right_steps_cut"] = cut
     if "error" in scene:
         row["problems"] = [scene["error"]]
     else:

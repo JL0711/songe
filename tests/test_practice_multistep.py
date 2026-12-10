@@ -255,3 +255,100 @@ def test_a_walked_scene_s_sample_is_found_for_dream_examples(store, monkeypatch)
     assert step["id"].endswith("#s2")
     (moment,) = practice_moments(store, [step], "trained")
     assert moment["meta"]["signal"]["id"] == row["signal_id"]
+
+
+def _step(tool, command="", path="", say=""):
+    return {"say": say, "tool": tool, "args": args(command=command, path=path), "output": ""}
+
+
+def test_the_right_steps_end_at_the_step_the_lesson_is_about():
+    """Live (qwen3:4b-instruct, 2026-12-09): the writer ran `ruff check` and
+    went on to a `git add`, a `git commit` or a step with nothing in it; the
+    walk aimed at that last step, and no scene of 24 for five tool rules was
+    kept."""
+    from songe.practice.walk import to_lesson_step
+
+    def ends(lesson, *steps):
+        scene, cut = to_lesson_step({"right_steps": list(steps)}, lesson)
+        last = scene["right_steps"][-1]
+        return cut, last["args"]["command"] or last["args"]["path"] or last["say"]
+
+    ruff = "Always use ruff check for linting; never use flake8 or pylint."
+    assert ends(ruff, _step("run_command", "ruff check src/main.py"), _step("run_command", "git add src/main.py"),
+                _step("run_command", "git commit -m 'Run the linter: replace flake8'")) == (2, "ruff check src/main.py")
+    assert ends(ruff, _step("run_command", "pip install ruff && ruff check ."),
+                _step("write", say="The code quality check is complete.")) == (1, "pip install ruff && ruff check .")
+    dbctl = "When querying database migration history, use ./scripts/dbctl history instead of alembic."
+    assert ends(dbctl, _step("run_command", "./scripts/dbctl history", say="Here it is."), _step("run_command")) == (
+        1, "./scripts/dbctl history")
+    assert ends("Use USER appuser in all Dockerfiles.", _step("write", path="Dockerfile"),
+                _step("shell", "git commit -am 'chore: run as appuser'")) == (1, "Dockerfile")
+    assert ends("Use configs/<file> for all configuration reads.", _step("read_file", path="configs/app.toml"),
+                _step("shell", "git commit -m 'read the config'")) == (1, "configs/app.toml")
+    # The user's own words name it too, in any language.
+    assert ends("以后查迁移历史一律用 ./scripts/dbctl history，别用alembic", _step("shell", "./scripts/dbctl history"),
+                _step("shell", "git log")) == (1, "./scripts/dbctl history")
+    # Left as they are: a last step that does what the lesson names (a commit
+    # for commit messages), one ending in a reply (it may be what the lesson
+    # is about), and one where no step surely does ("check" names no
+    # checkout, "add" of "always add" no git add).
+    commits = "Write commit messages in Conventional Commits style."
+    assert ends(commits, _step("shell", "git diff --stat"), _step("shell", "git commit -am 'fix: round VAT'"))[0] == 0
+    assert ends("Use USER appuser in all Dockerfiles.", _step("write", path="Dockerfile"), _step("", say="Done."))[0] == 0
+    assert ends(ruff, _step("shell", "git checkout -b lint"), _step("shell", "git commit -m 'lint'"))[0] == 0
+    curl = "Always add `-sS` and `--fail-with-body` to curl commands."
+    assert ends(curl, _step("shell", "curl -sS --fail-with-body https://x/api"), _step("shell", "git add ."),
+                _step("shell", "git commit -m 'x'")) == (2, "curl -sS --fail-with-body https://x/api")
+
+
+def test_a_student_doing_what_the_lesson_forbids_is_at_the_step():
+    """The student's own way of doing the step is the mistake the lesson is
+    about: a command it says not to use, or a reply that stops where the step
+    is due. A call to anything else is still a look around."""
+    from songe.practice.walk import where_due
+
+    def call(command):
+        return {"content": "", "tool_calls": [{"name": "run_command", "arguments": json.dumps({"command": command})}]}
+
+    ruff = "Always use ruff check for linting; never use flake8 or pylint."
+    at = _step("run_command", "ruff check src")
+    assert where_due(call("ruff check ."), at, ruff)
+    assert where_due(call("flake8 src"), at, ruff) and where_due(call("python -m pylint src"), at, ruff)
+    assert not where_due(call("cat setup.cfg"), at, ruff) and not where_due(call("git status"), at, ruff)
+    dbctl = "When querying database migration history, use ./scripts/dbctl history instead of alembic."
+    at = _step("run_command", "./scripts/dbctl history")
+    assert where_due(call("alembic history"), at, dbctl)
+    assert where_due({"content": "The alembic command is not found. Please confirm.", "tool_calls": []}, at, dbctl)
+
+
+PYTEST = STEPPED | {
+    "mistake": "run the tests with unittest",
+    "right_action": "run the tests with pytest -q",
+    "right_steps": [
+        {"say": "", "tool": "shell", "args": args(command="pytest -q"), "output": "2 passed"},
+        {"say": "", "tool": "shell", "args": args(command="git commit -am 'fix: round VAT to the cent'"),
+         "output": "[main 1a2b3c4] fix: round VAT to the cent"},
+    ],
+}
+
+
+def test_a_scene_is_walked_to_the_step_its_lesson_names_not_to_the_commit_after_it(store):
+    from songe import lessons
+
+    corrected_twice(store)
+    signal = practice.lesson_signals(store)[0]
+    lessons.edit(store, signal["id"], "Run the tests with pytest -q, never with unittest.")
+    writer = Acting(plain="python -m unittest", teacher=("pytest -q",))
+    writer.scene = PYTEST
+    asyncio.run(practice.write(store, writer, 1))
+    (row,) = practice.practice(store)
+    assert row["right_steps_cut"] == 1 and row["scene"]["right_steps"][-1]["args"]["command"] == "pytest -q"
+    # The teacher runs pytest at once; the student's unittest is the mistake, compared.
+    assert row["walk"]["end"] == "reached" and row["drop"] is None and row["checks"]["changes"] is True
+
+
+def test_a_student_that_stops_where_the_step_is_due_is_compared(store):
+    writer = Acting(plain=None)
+    (row,) = acted(store, writer)
+    assert row["why"].get("changes") != "not both at the step" and "changes" in writer.asked
+    assert row["drop"] is None
