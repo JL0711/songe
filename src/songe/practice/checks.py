@@ -264,6 +264,70 @@ def whole(answer):
     return json.dumps([visible(answer["text"] or "").strip(), calls], sort_keys=True)
 
 
+# Writing systems a user can write in that an English answer has none of;
+# Latin letters stand for too many languages to tell them apart by.
+SCRIPTS = (
+    re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]"),  # Chinese, Japanese
+    re.compile(r"[\u1100-\u11ff\uac00-\ud7af]"),  # Korean
+    re.compile(r"[\u0400-\u04ff]"),  # Cyrillic
+    re.compile(r"[\u0370-\u03ff]"),  # Greek
+    re.compile(r"[\u0590-\u05ff]"),  # Hebrew
+    re.compile(r"[\u0600-\u06ff]"),  # Arabic
+    re.compile(r"[\u0900-\u097f]"),  # Devanagari
+    re.compile(r"[\u0e00-\u0e7f]"),  # Thai
+)
+# A language of Latin letters asked for by name, or a translation ("Always
+# answer in English.", "翻译成英文").
+TONGUE = re.compile(
+    r"\b(?:english|spanish|french|german|portuguese|italian|dutch|turkish|vietnamese|indonesian|translat\w*)\b"
+    r"|(?:英|法|德|西班牙|葡萄牙|意大利|荷兰|土耳其|越南|印尼)[语語文]|翻译|翻譯|翻訳|영어|번역|английск|перев[ео]д",
+    re.I,
+)
+# A line of code written without a fence: a comment, a bracket, a quoted
+# string, a keyword or a "name: value" starts it, or a call, an assignment, a
+# flag or the end of a statement is in it.
+CODE_LINE = re.compile(
+    r"^\s*(?:[#${}\[\]()<'\"/^@]|--|[A-Z]{3,} [A-Za-z0-9./$({\[-]|[\w.-]+:(?: \S+){0,2}$"
+    r"|(?:import|from|def|class|return|const|let|var|if|for|while|else|try|export|async|public|private)\b)"
+    r"|[;{}\\]\s*$|=>|&&| =|\w\(|://| --?[a-z]"
+)
+
+
+def prose(text):
+    """What a message says in words: without its code, in blocks or inline."""
+    text = re.sub(r"```.*?(```|$)", " ", str(text or ""), flags=re.S)
+    return re.sub(r"`[^`\n]*`", " ", text)
+
+
+def latin(answer, script):
+    """Whether an answer is words in Latin letters, 40 letters or more beside
+    its code (CODE_LINE), with nothing in the writing system script."""
+    from ..quick import visible
+
+    text = prose(visible(answer or ""))
+    words = [line for line in text.splitlines() if not CODE_LINE.search(line)]
+    return len(re.findall(r"[A-Za-z]", " ".join(words))) >= 40 and not script.search(text)
+
+
+def switched(messages, before, after, about):
+    """Whether the note takes the answer out of the user's language: their
+    last message is in a writing system other than Latin letters (SCRIPTS),
+    and the answer with the note (after) is in Latin letters alone, where the
+    one without it (before) is not. Never when the message asks for such a
+    language by name, or the lesson (about: its words and the feedback it
+    came from) is about the language of answers."""
+    from ..sleep.judged import said
+
+    last = next((m for m in reversed(messages) if m.get("role") == "user"), None)
+    asked = said((last or {}).get("content"))
+    if TONGUE.search(f"{about}\n{asked}") or re.search(r"\blanguage\b|语言|語言", str(about), re.I):
+        return False
+    return any(
+        len(script.findall(prose(asked))) >= 2 and latin(after, script) and not latin(before, script)
+        for script in SCRIPTS
+    )
+
+
 async def changes(row, signal, reader, *, agent=False):
     """(kept, why, the answer with the note): does the scene's note change
     what the served model answers, towards the lesson? agent: asked at the
@@ -292,6 +356,11 @@ async def changes(row, signal, reader, *, agent=False):
     why = {"plain": shown(before, 300), "taught": shown(after, 300)}
     if shown(after) == "(nothing)" or whole(before) == whole(after):
         return False, why | {"changes": "same"}, taught
+    said = f"{signal.get('lesson') or ''}\n{signal.get('text') or ''}"
+    if not agent and switched(row["messages"], before["text"], after["text"], said):
+        # The answer a plain chat's scene trains along, in another language
+        # than the user's: it would teach answering them in that one.
+        return False, why | {"changes": "another language"}, taught
     if agent:
         from .walk import is_the_step, where_due
 
@@ -306,7 +375,6 @@ async def changes(row, signal, reader, *, agent=False):
         # alembic was missing and stopped, and the only tool scene of 24 that
         # was walked to its step was dropped here).
         intended = (row["scene"].get("right_steps") or [{}])[-1]
-        said = f"{signal.get('lesson') or ''}\n{signal.get('text') or ''}"
         if not (is_the_step(taught, intended) and where_due(plain, intended, said)):
             return False, why | {"changes": "not both at the step"}, taught
     # The user's own words when there are any: the lesson is a model's

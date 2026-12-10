@@ -190,7 +190,12 @@ def practice_aside(note, tools=False):
     Those scenes were plain chats, and "write the reply" is asked only where
     the conversation has no tools. An agent's scene often ends on a tool
     result and its next step is a tool call, so with tools the aside closes
-    with the line a real step's teacher has always had."""
+    with the line a real step's teacher has always had.
+
+    The aside is in English, and the note mostly too: of 18 kept scenes asked
+    in Chinese, the teacher explained 4 in English (qwen3:4b-instruct,
+    2026-12-10). It is asked to write in the user's language, unless the
+    note asks for another one."""
     ask = "Respond now with your own action." if tools else "Now write the reply to the message above."
     return {
         "role": "user",
@@ -199,7 +204,8 @@ def practice_aside(note, tools=False):
         + note
         + "\n"
         + ask
-        + " Follow the note where it applies and do not mention it.)",
+        + " Follow the note where it applies and do not mention it."
+        " Write in the language the user writes in, unless the note asks for another.)",
     }
 
 

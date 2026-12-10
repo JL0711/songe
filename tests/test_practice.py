@@ -355,6 +355,64 @@ def test_a_plain_scene_is_kept_when_its_note_changes_the_answer(store, monkeypat
     assert "Answer A:\npip install it" in judged[0] and "Answer A:\nuv add it" in judged[1]
 
 
+ZH_MESSAGES = ["怎么把 numpy 装进这个项目？", "帮我加上 pandas，用什么命令？", "这里需要 httpx，怎么装？"]
+
+
+@pytest.mark.parametrize("taught, kept", [
+    ("Use uv to add the package: run uv add in the project folder, then import it as usual.", False),
+    ("用 uv 来装：在项目目录里运行 `uv add numpy`。", True),
+    ("```bash\nuv add numpy\n```", True),
+    ("# Add the package to the project, then import it in the script\nuv add numpy && python -c 'import numpy'", True),
+])
+def test_a_plain_scene_whose_answer_with_the_note_leaves_the_users_language_is_dropped(
+        store, monkeypatch, taught, kept):
+    """Live (qwen3:4b-instruct, 2026-12-10): the note shown with a scene is
+    in English, and of 18 kept scenes asked in Chinese, 4 had an answer in
+    Chinese without the note and in English with it ("解释一下在 GraphQL 中
+    query 和 mutation 的区别" got an English table). Trained on, they teach
+    Chinese questions English answers. An answer of code alone, with a fence
+    or without, says nothing of a language."""
+    writer = ChatWriter(messages=ZH_MESSAGES, plain="用 pip install 就行。", taught=taught)
+    rows = chat_written(store, monkeypatch, writer)
+    assert all((r["drop"] is None) is kept for r in rows)
+    if not kept:
+        assert all(r["why"]["changes"] == "another language" and "teacher_answer" not in r for r in rows)
+    # The teacher is asked to write in the user's language.
+    assert all("Write in the language the user writes in" in asked[-1]["content"] for asked in writer.replied[1::2])
+
+
+def test_an_answer_leaves_the_users_language_unless_the_lesson_names_one():
+    from songe.practice.checks import switched
+
+    asked = [{"role": "user", "content": "解释一下在 GraphQL 中 query 和 mutation 的区别"}]
+    chinese = "GraphQL 里 query 读数据，mutation 改数据。"
+    english = "In GraphQL, a query reads data and a mutation changes it on the server."
+    tables = "Use Markdown tables for comparisons."
+    assert switched(asked, chinese, english, tables)
+    assert not switched(asked, chinese, english, "Always answer in English.")
+    assert not switched(asked, chinese, chinese, tables)
+    assert not switched(asked, chinese, "| query | mutation |\n|---|---|", tables)
+    # In English without the note too: not the note's doing.
+    assert not switched(asked, english, english + " Both can take arguments.", tables)
+    assert not switched([{"role": "user", "content": "Explain GraphQL queries."}], chinese, english, tables)
+    # Code without a fence is no English, whatever its names and comments.
+    for code in (
+        "const filterBy = (items, predicate) => {\n  return items.filter(predicate);\n};",
+        "^(\\d+)\\.(\\d+)$\n# Match each segment: one or more digits\n# Then the end of the version number",
+        '{\n  "error": {\n    "message": "The file upload failed, the file is too large."\n  }\n}',
+        "FROM node:18-alpine\nWORKDIR /application\nCOPY package.json ./\nRUN npm install --production\nUSER appuser",
+    ):
+        assert not switched(asked, chinese, code, "Use arrow functions."), code
+        assert switched(asked, chinese, f"{code}\n\n{english}", "Use arrow functions."), code
+    # A language the message itself asks for is the right one.
+    translate = [{"role": "user", "content": "把这句翻译成英文：今天下雨，比赛取消了。"}]
+    rain = "It is raining today, so the match has been called off."
+    assert not switched(translate, f"英文是：{rain}", rain, "Just the translation.")
+    assert switched([{"role": "user", "content": "用中文解释 GraphQL 的 query"}], chinese, english, tables)
+    russian = [{"role": "user", "content": "Объясни, что такое query в GraphQL"}]
+    assert switched(russian, "Запрос query читает данные с сервера.", english, tables)
+
+
 def test_a_plain_scene_is_kept_when_the_judge_cannot_tell_in_one_order(store, monkeypatch):
     """Live: of 384 scenes 173 were kept, and many dropped ones did follow
     the lesson (answers that began "Yes, chef.", bare SQL under "Only the

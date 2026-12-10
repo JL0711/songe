@@ -144,7 +144,8 @@ def test_a_practice_scenes_note_is_an_aside_the_teacher_does_not_answer(config):
     aside = teacher["messages"][-1]
     assert aside["role"] == "user" and note in aside["content"]
     assert aside["content"].startswith("(Not part of the conversation.")
-    assert aside["content"].endswith("do not mention it.)")
+    assert aside["content"].endswith("do not mention it. Write in the language the user writes in,"
+                                     " unless the note asks for another.)")
     assert "observations" not in aside["content"]
     # A real step's hindsight is evidence and keeps its marked block.
     real = json.loads(bytes(paired_prompts(Tokenizer(), scene | {"practice": False}, config)[1]))
@@ -164,7 +165,8 @@ def test_an_agents_practice_scene_asks_its_teacher_for_an_action_not_a_reply(con
         "context": scene["context"] + [ran, {"role": "tool", "tool_call_id": "a", "content": "ok"}],
         "tools": [{"type": "function", "function": {"name": "shell", "parameters": {"type": "object", "properties": {}}}}],
     }
-    closing = " Follow the note where it applies and do not mention it.)"
+    closing = (" Follow the note where it applies and do not mention it."
+               " Write in the language the user writes in, unless the note asks for another.)")
     aside = json.loads(bytes(paired_prompts(Tokenizer(), agent, config)[1]))["messages"][-1]["content"]
     assert aside.startswith("(Not part of the conversation.") and note in aside
     assert aside.endswith("\nRespond now with your own action." + closing) and "write the reply" not in aside
