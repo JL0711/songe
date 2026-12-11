@@ -191,7 +191,14 @@ def derive_keys():
 
 
 def probe_sizes(policy, minimum, lengths, target, rows, failures):
-    """Resume at the last geometry; bisect only absolute capacity failures."""
+    """Resume at the last geometry; bisect only absolute capacity failures.
+
+    A length counts only with a whole answer in it (coverage, can_train), so
+    below a failing one the shortest length that holds a whole answer comes
+    first, and the bisection starts from there. From the shortest prompt it
+    tried (43 + 1024) // 2 = 533 tokens, 490 of them answer where training
+    uses 512: that row never counted, nothing was left to try, and the model
+    was loaded and measured again in every idle gap without ever training."""
 
     from .sizing import dimensions
 
@@ -214,11 +221,15 @@ def probe_sizes(policy, minimum, lengths, target, rows, failures):
                 and dimensions(r)[2] == 1
                 and r["sequence"] < boundary
             ),
-            default=minimum - 1,
+            default=0,
         )
-        from .calibration_state import close_enough
+        from .calibration_state import close_enough, whole_answer
 
-        lengths = [] if close_enough(low, boundary) else [(low + boundary) // 2]
+        whole = whole_answer(policy, minimum)
+        if low:
+            lengths = [] if close_enough(low, boundary) else [(low + boundary) // 2]
+        else:
+            lengths = [whole] if whole < boundary else []
     else:
         lengths = sorted({minimum, *lengths, target, last})
         lengths = [

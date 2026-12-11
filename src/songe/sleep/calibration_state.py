@@ -123,6 +123,23 @@ def close_enough(low, boundary):
     return boundary - low <= max(64, boundary // 10)
 
 
+def whole_answer(config, minimum):
+    """The shortest length that holds a whole answer (response_tokens) after
+    the shortest prompt; minimum is that prompt and one token."""
+    return minimum + config.response_tokens - 1
+
+
+def bounded(config, saved, boundary, maximum):
+    """Whether a length that does not fit leaves nothing to measure below it:
+    the longest that fits (maximum) is close to it, or no length below it
+    holds a whole answer, and nothing trains without one (can_train)."""
+    return boundary is not None and (
+        close_enough(maximum, boundary)
+        or not maximum
+        and boundary <= whole_answer(config, saved.get("minimum_sequence") or 1)
+    )
+
+
 def coverage(config, rows, target):
     """Coverage needs one jointly measured geometry, not independent maxima."""
     return (
@@ -414,14 +431,14 @@ def progress(config, saved, target, pool):
     # A failing probe brackets capacity. Only an adjacent successful probe at
     # the smallest chunk proves that *no* larger sequence fits.
     boundary, maximum = bracket(config, rows, failures)
-    memory_bounded = boundary is not None and close_enough(maximum, boundary)
+    memory_bounded = bounded(config, saved, boundary, maximum)
     chunk_bounded = chunk_limited(config, failures, target, maximum)
     # A size held for lack of free memory brackets only today's capacity:
     # measurement pauses there, but no sample is judged by it.
     held_boundary, held_maximum = bracket(config, rows, failures + held)
-    sequence_held = (
-        held_boundary is not None and close_enough(held_maximum, held_boundary)
-    ) or chunk_limited(config, held, target, held_maximum)
+    sequence_held = bounded(config, saved, held_boundary, held_maximum) or chunk_limited(
+        config, held, target, held_maximum
+    )
     teacher_target = saved.get("teacher_target_sequence", 0)
     measured_teacher = teacher_measured(saved)
     teacher_bounds = [

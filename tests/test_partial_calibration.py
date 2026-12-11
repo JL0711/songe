@@ -1670,6 +1670,32 @@ def test_a_stop_while_loading_is_not_repeated_until_more_is_free_or_a_day_has_pa
     assert len(loading.loads) == 3 and "load_stopped_bytes" not in store.get("calibration")
 
 
+@pytest.mark.parametrize("fits, longest", [(300, None), (520, None), (700, 672), (900, 847)])
+def test_a_length_counts_only_with_a_whole_answer_in_it(config, store, measured, fits, longest):
+    """Answers of 512 tokens, on a machine where 1024 tokens do not fit: the
+    size tried next was 533 tokens, 490 of them answer, which counts for
+    nothing. Nothing was left to try, measuring was never done, and the model
+    was loaded again in every idle gap."""
+    from songe.sleep.calibration_state import can_train, needs_growth
+    from songe.sleep.sizing import choose_size
+
+    backend, _ = measured
+    config.response_tokens, config.max_sequence = 512, 8192
+    config.save(store.root)
+    store.sync_steps([step(3000)])
+    store.set("calibration", {})
+    backend.capacity = fits
+    calibrate._calibrate(config, store.root, (256, 512, 1024, 2048))
+    saved, calls = store.get("calibration"), len(backend.calls)
+    assert saved["progress"]["complete"] and saved["progress"]["completion_reason"] == "memory"
+    assert not needs_growth(config, store)
+    size = choose_size(config, saved, Snapshot(24 * GB, 20 * GB), {})
+    assert can_train(config, saved) is bool(longest) is bool(size)
+    assert not longest or size["max_sequence"] == longest
+    calibrate._calibrate(config, store.root, (256, 512, 1024, 2048))
+    assert len(backend.calls) == calls  # nothing is tried twice
+
+
 def test_memory_another_program_took_is_not_what_the_load_needs(loading, store):
     """The load held 6 GB while another program took 5 GB: the wait was for the
     whole 11 GB, though the 10.5 GB free since was more than it had had. The
