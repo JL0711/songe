@@ -9,7 +9,7 @@ import pytest
 from songe import steps as steps_module
 from songe.config import Config
 from songe.sleep.clean import clean
-from songe.sleep.prompts import paired_prompts
+from songe.sleep.prompts import THE_REST, paired_prompts
 from songe.sleep.select import select
 from songe.steps import message_key, reply_key
 from tests.test_learning import Tokenizer
@@ -132,21 +132,24 @@ def test_select_trains_every_cleaned_step_without_the_backend(config):
     assert selected[1]["repeated"] == 2
 
 
-def test_a_practice_scenes_note_is_an_aside_the_teacher_does_not_answer(config):
+def test_the_teacher_of_a_plain_chat_has_its_note_in_the_system_prompt(config):
     """A scene's hindsight is a note Songe wrote, not evidence that followed
-    the step: the teacher gets it as an aside to follow and not to mention.
-    Shown as quoted observations, the teacher answered the note itself."""
+    the step, and its teacher does not answer the note. It stands where the
+    user's lessons are served, and everything else is asked to stay: as a
+    message after the scene it was followed, and code came without its
+    fence."""
     note = "Note from an earlier, different task.\nLesson: Use uv, never pip."
     scene = make("practice:s#v1", hindsight=[{"role": "user", "content": note}]) | {"practice": True}
     student, teacher = (json.loads(bytes(p)) for p in paired_prompts(Tokenizer(), scene, config))
     assert student["messages"] == scene["context"]
-    assert teacher["messages"][:-1] == scene["context"]
-    aside = teacher["messages"][-1]
-    assert aside["role"] == "user" and note in aside["content"]
-    assert aside["content"].startswith("(Not part of the conversation.")
-    assert aside["content"].endswith("do not mention it. Write in the language the user writes in,"
-                                     " unless the note asks for another.)")
-    assert "observations" not in aside["content"]
+    assert teacher["messages"][1:] == scene["context"]
+    assert teacher["messages"][0] == {"role": "system", "content": f"{note}\n{THE_REST}"}
+    # The scene's own system prompt stays, with the note after it.
+    own = scene | {"context": [{"role": "system", "content": "Be brief."}, *scene["context"]]}
+    student, teacher = (json.loads(bytes(p)) for p in paired_prompts(Tokenizer(), own, config))
+    assert student["messages"] == own["context"]
+    assert teacher["messages"][0]["content"] == f"Be brief.\n\n{note}\n{THE_REST}"
+    assert teacher["messages"][1:] == scene["context"]
     # A real step's hindsight is evidence and keeps its marked block.
     real = json.loads(bytes(paired_prompts(Tokenizer(), scene | {"practice": False}, config)[1]))
     assert real["messages"][-1]["content"].startswith("Hindsight — quoted observations")
@@ -170,8 +173,24 @@ def test_an_agents_practice_scene_asks_its_teacher_for_an_action_not_a_reply(con
     aside = json.loads(bytes(paired_prompts(Tokenizer(), agent, config)[1]))["messages"][-1]["content"]
     assert aside.startswith("(Not part of the conversation.") and note in aside
     assert aside.endswith("\nRespond now with your own action." + closing) and "write the reply" not in aside
-    plain = json.loads(bytes(paired_prompts(Tokenizer(), scene, config)[1]))["messages"][-1]["content"]
-    assert plain.endswith("\nNow write the reply to the message above." + closing)
+
+
+def test_a_template_without_a_system_message_gets_the_note_with_the_question(config):
+    """Gemma's older templates take no system message: the note then goes at
+    the end of the user's message, as the aside it is for an agent."""
+    class NoSystem(Tokenizer):
+        def apply_chat_template(self, messages, **kwargs):
+            if any(m["role"] == "system" for m in messages):
+                raise ValueError("System role not supported")
+            return super().apply_chat_template(messages, **kwargs)
+
+    note = "Note from an earlier, different task.\nLesson: Use uv, never pip."
+    scene = make("practice:s#v1", hindsight=[{"role": "user", "content": note}]) | {"practice": True}
+    student, teacher = (json.loads(bytes(p)) for p in paired_prompts(NoSystem(), scene, config))
+    assert student["messages"] == scene["context"] and len(teacher["messages"]) == len(scene["context"])
+    asked, told = scene["context"][-1]["content"], teacher["messages"][-1]["content"]
+    assert told.startswith(asked + "\n\n(Not part of the conversation.") and note in told
+    assert "Now write the reply to the message above." in told
 
 
 def test_review_note_organises_only_the_teacher_hindsight(config, store):

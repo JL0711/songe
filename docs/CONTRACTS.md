@@ -1024,10 +1024,13 @@ the first cycle), frozen, on the same c plus a marked hindsight block: the logge
 observations, then the idle review's "What went wrong" and "Lesson" when the reply
 was reviewed, then "Respond now with your own action." A practice scene's
 hindsight is one note Songe wrote (the lesson and the feedback it came from), so
-its teacher gets that note as an aside instead: not part of the conversation,
-shown only to it, to follow where it applies and not to mention. The aside asks
-for "the reply to the message above" when the scene has no tools and, when it
-has, for "your own action" as a real step's block does. General anchors
+its teacher gets that note another way. Without tools in the scene it stands in
+the system prompt, where the user's lessons are served, with the request to
+answer as usual where it says nothing (language, code in fenced blocks). With
+tools it is an aside after the scene: not part of the conversation, shown only
+to the teacher, to follow where it applies and not to mention, and asking for
+"your own action" as a real step's block does. A chat template that takes
+neither gets the aside at the end of the last user message. General anchors
 carry no hindsight and keep the original base as teacher. Forward KL over the full
 vocabulary, each vocabulary entry's contribution clipped at `vocab_clip`
 (provisional 1.0 until measured), is evaluated on the student's freshly sampled

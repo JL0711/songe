@@ -1250,6 +1250,7 @@ def test_measuring_covers_the_practice_scenes_a_dream_trains_on(config, store):
         sample_revisions,
         smallest_pending,
     )
+    from songe.sleep.prompts import practice_messages
 
     store.sync_steps([step(200, 1)])
     with store.connect() as db:
@@ -1276,14 +1277,16 @@ def test_measuring_covers_the_practice_scenes_a_dream_trains_on(config, store):
     samples, _, key = measure_pool(dreams, store, Tokenizer())
     lengths = {s["id"]: s["teacher_sequence"] for s in samples}
     assert set(lengths) == {"sample-1"} | {f"practice:sig{i}#v1" for i in range(3)}
-    assert lengths["practice:sig0#v1"] == 38 + 400 + dreams.response_tokens
+    # Its teacher has the note at the end of the scene's system prompt.
+    asked = practice_messages(row["messages"], row["teacher_note"])[0]["content"]
+    assert 400 < len(asked) and lengths["practice:sig0#v1"] == 38 + len(asked) + dreams.response_tokens
     assert lengths["practice:sig0#v1"] > lengths["sample-1"]
     # The check that runs on every refresh counts the same pool without
     # decoding it; a different key would ask for measuring again, for ever.
     assert key == revisions_key(sample_revisions(store, dreams))
     # The scheduler can now see that nothing pending fits a small slice,
     # instead of loading the model to find out.
-    assert smallest_pending(dreams, {"samples": samples}, store) == 566
+    assert smallest_pending(dreams, {"samples": samples}, store) == lengths["practice:sig0#v1"]
 
 
 def test_a_teacher_length_the_ladder_jumped_over_is_measured_when_asked(

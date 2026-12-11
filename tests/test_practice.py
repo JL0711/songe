@@ -331,7 +331,7 @@ class ChatWriter(FakeReader):
 
     async def reply(self, messages, *, max_tokens, temperature=0, think=None):
         self.replied.append(messages)
-        noted = "Not part of the conversation" in messages[-1]["content"]
+        noted = "The user expects this in all their work" in messages[0]["content"]
         return {"content": self.taught if noted else self.plain, "finished": True, "reasoned": self.reasoned}
 
 
@@ -375,10 +375,11 @@ def test_a_plain_scene_is_kept_when_its_note_changes_the_answer(store, monkeypat
     rows = chat_written(store, monkeypatch, writer)
     assert all(r["checks"]["changes"] is True for r in rows)
     assert rows[0]["teacher_answer"] == {"content": "uv add it", "finished": True}
-    # Two answers per scene: the scene alone, then with its note as an aside.
+    # Two answers per scene: the scene alone, then with its note where the
+    # user's lessons are served.
     alone, noted = writer.replied[:2]
     assert alone == rows[0]["messages"]
-    assert noted[:-1] == rows[0]["messages"] and "\nUse uv to install" in noted[-1]["content"]
+    assert noted[1:] == rows[0]["messages"] and "\nUse uv to install" in noted[0]["content"]
     # The judge reads the user's own words, each pair in both orders.
     judged = [p for p, name in zip(writer.prompts, writer.asked, strict=True) if name == "changes"]
     assert len(judged) == 6 and all("I use uv, not pip." in p for p in judged)
@@ -410,7 +411,7 @@ def test_a_plain_scene_whose_answer_with_the_note_leaves_the_users_language_is_d
     if not kept:
         assert all(r["why"]["changes"] == "another language" and "teacher_answer" not in r for r in rows)
     # The teacher is asked to write in the user's language.
-    assert all("Write in the language the user writes in" in asked[-1]["content"] for asked in writer.replied[1::2])
+    assert all("in the user's language" in asked[0]["content"] for asked in writer.replied[1::2])
 
 
 def test_an_answer_leaves_the_users_language_unless_the_lesson_names_one():

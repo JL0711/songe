@@ -177,8 +177,18 @@ def review_note(step):
     return ("\n".join(parts) + "\n") if parts else ""
 
 
+# What the teacher of a plain chat is told besides its note: with it 202 of
+# 232 answers kept their code fence, without it two in three did
+# (practice_messages).
+THE_REST = (
+    "Follow it, and where it says nothing answer as you would without it: in the user's language, with code in"
+    " fenced code blocks."
+)
+
+
 def practice_aside(note, tools=False):
-    """The teacher's extra message on a practice scene.
+    """The teacher's extra message on an agent's practice scene, and on a
+    plain chat's where the template takes no system message.
 
     A scene's hindsight is one note Songe wrote (the lesson and the feedback
     it came from), not evidence that followed the step. Shown as quoted
@@ -210,11 +220,24 @@ def practice_aside(note, tools=False):
 
 
 def practice_messages(scene, note, *, merged=False, tools=False):
-    """A practice scene as its teacher is asked it: the scene, then the note
-    as an aside. merged: for a chat template that takes no second user
-    message in a row, the aside goes at the end of the last user message
-    (as paired_prompts does when rendering fails). tools: an agent's scene,
-    asked for its action as training asks it (paired_prompts)."""
+    """A practice scene as its teacher is asked it, in practice and in
+    training (paired_prompts).
+
+    A plain chat's has the note in its system prompt, where the user's
+    lessons are served (proxy.with_lessons). As a message after the scene it
+    cost the answer its layout: 52 of those 232 kept their fence, and an
+    answer that followed the note and kept it was got in 89 of 255 scenes,
+    against 207 (qwen3:4b-instruct, 2026-12-11).
+
+    An agent's (tools) has it as an aside after the scene: from there it
+    took the lesson's step in 53 of 128 scenes, from the system prompt in
+    27. merged: for a chat template that does not take it there (no system
+    message, no second user message in a row), the aside goes at the end of
+    the last user message."""
+    if not tools and not merged:
+        from ..proxy import with_lessons
+
+        return with_lessons(scene, f"{note}\n{THE_REST}")
     aside = practice_aside(note, tools=tools)
     if not merged:
         return [*scene, aside]
@@ -283,16 +306,19 @@ def paired_prompts(
         + (review_note(step) if h else "")
         + "Respond now with your own action.",
     }
+    shown = messages + ([note] if h else [])
     if h and step.get("practice"):
-        note = practice_aside(str(budgeted(tokenizer, h, config)[-1].get("content") or ""), tools=bool(tools))
+        lesson = str(budgeted(tokenizer, h, config)[-1].get("content") or "")
+        shown = practice_messages(messages, lesson, tools=bool(tools))
+        note = practice_aside(lesson, tools=bool(tools))
 
     def pair():
         student = render(tokenizer, messages, tools)
-        teacher_messages = messages + ([note] if h else [])
         try:
-            teacher = render(tokenizer, teacher_messages, tools)
+            teacher = render(tokenizer, shown, tools)
         except UnusableStep:
-            # Strict alternating-role templates cannot append a second user.
+            # Strict alternating-role templates cannot append a second user,
+            # and some take no system message.
             # Attach the marked observation to the last user in the same context.
             teacher_messages = copy.deepcopy(messages)
             last_user = next(
