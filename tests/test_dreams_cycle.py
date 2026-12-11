@@ -1866,6 +1866,85 @@ def test_a_tool_call_that_its_room_cut_decides_nothing(reasoner):
     assert "cut" not in broken and not broken["valid"] and "cut" not in long
 
 
+def test_a_tool_call_that_only_repeats_itself_is_a_broken_answer(reasoner):
+    """A version stuck in a loop inside its call was given no verdict, like one
+    that writes a long file: with one or two such moments it could be adopted."""
+    judged, step = reasoner
+    start = '<tool_call> {"name": "shell", "arguments": {"command": "'
+    for stuck in (start + "pnpm add zod && " * 2000, start + "src/ " * 2000, start + "a b c d e f g " * 2000):
+        for model in (Reasoner(500, stuck), Reasoner(0, stuck, opened=False)):
+            got = judged.write(model, step)
+            assert got["loops"] and "cut" not in got
+    # Rows alike but not the same are a file, not a loop, and so are a few cards
+    # alike, the same row on each line, or a matrix on one line.
+    card = " ".join(f"w{n}" for n in range(40)) + " "
+    for page in (" ".join(f'<rect x="{n}" y="0" width="1" /> .a{n} {{ color: red; }}' for n in range(400)), card * 20,
+                 '<td><input maxlength="1"></td>\\n ' * 200, f"[{', '.join('0' * 20)}], " * 40):
+        got = judged.write(Reasoner(0, start + page, opened=False), step)
+        assert got["cut"] and "loops" not in got
+    assert judged.loops([1, 2, 3] * 20) and judged.loops([7] * 20) and not judged.loops(list(range(60)))
+    assert not judged.loops([]) and not judged.loops([1]) and not judged.loops(list(range(24)) * 6)
+
+
+def test_a_version_stuck_in_its_call_wins_nothing_by_the_sentence_before_it(reasoner, monkeypatch):
+    """The judge is shown the text of an answer and its whole calls. "I will
+    run ./scripts/dbctl history again." and then a call without end read as
+    following the rule, and one such moment could get a version adopted."""
+    judged, step = reasoner
+    rule = {"role": "user", "content": "Use ./scripts/dbctl for migrations."}
+    step = step | {"hindsight": [rule]}
+    said = "I will run ./scripts/dbctl history again. "
+    call = '<tool_call> {"name": "shell", "arguments": {"command": "'
+    stuck = judged.write(Reasoner(0, said + call + "&& ./scripts/dbctl history " * 2000, opened=False), step)
+    assert stuck["loops"] and "dbctl" in stuck["text"]
+    monkeypatch.setattr(judged, "does", lambda backend, step, answer: "dbctl" in answer["text"])
+    plain, right = ({"text": t, "tool_calls": [], "valid": True} for t in ("Run alembic history.", "Run ./scripts/dbctl history."))
+    assert judged.outcome(None, step, plain, stuck) == ("tie", "neither")
+    assert judged.outcome(None, step, right, stuck) == ("loss", "judge")
+    assert judged.outcome(None, step, stuck, right) == ("win", "judge")
+    # A cloud judge read the same sentence.
+    assert judged.outcome(None, step, plain, stuck, store=object(), asked=(False, True))[:2] == ("tie", "neither")
+    # Without a sentence the judge was shown "(nothing)", which breaks no "never run npm".
+    monkeypatch.setattr(judged, "does", lambda backend, step, answer: "npm" not in judged.shown(answer))
+    npm, silent = ({"text": t, "tool_calls": [], "valid": bool(t)} for t in ("npm install zod", ""))
+    bare = judged.write(Reasoner(0, call + "yarn add zod && " * 2000, opened=False), step)
+    for nothing in (bare, silent):
+        assert judged.outcome(None, step, npm, nothing) == ("tie", "neither")
+        assert judged.outcome(None, step, right, nothing) == ("loss", "judge")
+    # Nor is a lesson learned by it.
+    assert not judged.follows(None, step | {"teacher_answer": {"content": stuck["text"]}}, stuck)
+
+
+def test_a_long_file_that_quotes_the_marks_of_a_thought_is_still_cut(reasoner):
+    judged, step = reasoner
+    start = '<tool_call> {"name": "shell", "arguments": {"command": "'
+    words = " ".join(f"w{n}" for n in range(900))
+    for quoted in ("</think> ", "<think> (.*?) </think> ", "<think> "):
+        got = judged.write(Reasoner(0, f"{start} {quoted} {words}", opened=False), step)
+        assert got["cut"], quoted
+        # It is written once: there is no thought to give room to.
+        model = Reasoner(0, f"{start} {quoted} {words}", opened=False)
+        judged.write(model, step)
+        assert model.limits == [judged.ANSWER_TOKENS], quoted
+
+
+def test_a_thought_that_stays_open_is_cut_though_it_called_nothing(reasoner, monkeypatch):
+    judged, step = reasoner
+
+    def cannot(self, text, add_special_tokens=True):
+        raise TypeError("no such form")
+
+    monkeypatch.setattr(Reasoner, "encode", cannot)
+    left_open = judged.write(Reasoner(9000), step)
+    assert left_open["cut"] and not left_open["tool_calls"]
+
+
+def test_a_thought_opened_again_after_its_close_is_no_cut_call(reasoner):
+    judged, step = reasoner
+    again = judged.write(Reasoner(9000, "<think> " + "hm " * 3000, opened=False, preamble="<think>"), step)
+    assert "cut" not in again and not again["valid"]
+
+
 def test_answers_kept_under_another_rule_are_written_again(reasoner, tmp_path):
     """A Dream stopped before an upgrade has answers, and verdicts on them,
     written with another room for the reply. Set against new ones the room

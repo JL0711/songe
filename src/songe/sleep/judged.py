@@ -193,7 +193,10 @@ def write(backend, step, max_tokens=ANSWER_TOKENS, notes=""):
     An answer with no reply to judge is marked cut and is given no verdict
     (outcome): a thought left open by a tokenizer that cannot write the
     closing, or a tool call still unfinished where its room ran out (a file of
-    a hundred lines), of which the judge would be shown nothing."""
+    a hundred lines), of which the judge would be shown nothing. A call that
+    only repeats itself there is no long file but a broken answer, and marked
+    loops: it does what was asked in no case (decided), whatever the sentence
+    before the call says."""
     if notes:
         from ..proxy import with_lessons
 
@@ -231,14 +234,34 @@ def write(backend, step, max_tokens=ANSWER_TOKENS, notes=""):
         y, text, limit = y + list(more), text + rest, len(y) + max_tokens
     found = {"tokens": list(y), **answer(text, backend.tokenizer, step.get("tools"))}
     if len(y) >= limit and not found["tool_calls"] and not found["valid"]:
-        cut = True
+        thought = reasons(backend.tokenizer, student, text)
+        calling = CALL.search(text.split("</think>", 1)[-1] if thought else text)
+        room = found["tokens"][-max_tokens:]
+        # Rows alike, each on its line, are a file: a table, the cards of a page.
+        rows = re.search(r"\n|\\n", backend.tokenizer.decode(room[len(room) // 2:]))
+        if calling and not cut and loops(room) and not rows:
+            return found | {"loops": True}
+        cut = cut or bool(calling)
     return found | {"cut": True} if cut else found
+
+
+def loops(tokens):
+    """Whether an answer only repeats itself by its end: the last half of its
+    tokens is one phrase, ten times or more (a matrix on one line has longer
+    rows). Not by the share of repeated phrases (gate.LOOPING): a page of CSS
+    rules has half of them, and "src/src/src/", a word without end, none."""
+    tail = tokens[len(tokens) // 2:]
+    return any(tail[n:] == tail[:-n] for n in range(1, len(tail) // 10 + 1))
+
+
+CALL = re.compile(r"<tool_call>|<\|tool_call|<function=")  # where an answer begins its call
 
 
 def reasons(tokenizer, prompt, text):
     """Whether this answer reasons: a <think> opened before any is closed, by
-    the template at the end of the prompt or by the answer."""
-    return "<think>" in text.split("</think>", 1)[0] or (
+    the template at the end of the prompt or by the answer. Not one quoted in
+    its call, in a file it writes."""
+    return "<think>" in CALL.split(text.split("</think>", 1)[0], maxsplit=1)[0] or (
         tokenizer.decode(list(prompt[-8:])).rstrip().endswith("<think>")
     )
 
@@ -550,7 +573,10 @@ def decided(was, now, before, after, no_tools=lambda: False):
     feedback asks for that (no_tools). Each answer is judged alone, and a tool
     call is not the reply yet: a rule about the reply (its language, its
     length) reads as unmet by the version still looking and met by one that
-    answered from memory instead."""
+    answered from memory instead. An answer stuck in its call (write), or with
+    nothing to show, does nothing, whatever the judge says of it: it read the
+    sentence before that call, or "(nothing)", which breaks few rules."""
+    was, now = (False if a.get("loops") or shown(a) == "(nothing)" else v for v, a in ((was, before), (now, after)))
     if was is None or now is None:
         return "tie", "unclear"
     if now and not was:
@@ -617,7 +643,7 @@ def follows(backend, step, answer):
     from ..practice.prompts import CHANGES
 
     taught = {"text": (step.get("teacher_answer") or {}).get("content") or "", "tool_calls": []}
-    if not visible(taught["text"]):
+    if not visible(taught["text"]) or answer.get("loops"):
         return False
     if not differs(taught, answer):
         return True
