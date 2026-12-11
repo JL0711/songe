@@ -296,21 +296,26 @@ class Session:
             for n in sorted(used)
             if n in self.tools
         )
-        lesson = await self.model.ask(
-            P.LESSON.format(
-                task=self.task_text(item),
-                steps=self.short(shown),
-                feedback=in_json(self.short(text[:1500])) + about,
-                reason=signal["reason"],
-                after=self.after_view(item),
-                # The user's own words can hold a wish to keep as they said it;
-                # a tool's output can hold a fact to keep as it said it; and a
-                # failure the conversation ended on is about the whole attempt.
-                wish=P.USER_WISH if source == "user" else self.tool_notes(source, type_, item),
-            ),
-            P.LESSON_SCHEMA,
-            "lesson",
-        )
+        # The user's own words can hold a wish to keep as they said it; a
+        # tool's output can hold a fact to keep as it said it; and a failure
+        # the conversation ended on is about the whole attempt.
+        wish = P.USER_WISH if source == "user" else self.tool_notes(source, type_, item)
+
+        def worded(more=""):
+            return self.model.ask(
+                P.LESSON.format(
+                    task=self.task_text(item),
+                    steps=self.short(shown),
+                    feedback=in_json(self.short(text[:1500])) + about,
+                    reason=signal["reason"],
+                    after=self.after_view(item),
+                    wish=wish + more,
+                ),
+                P.LESSON_SCHEMA,
+                "lesson",
+            )
+
+        lesson = await self.says_what(await worded(), worded, text, source == "user")
         signal.update(
             {k: lesson.get(k) for k in ("lesson", "short", "instance", "generality", "verifiable")}
         )
@@ -321,6 +326,32 @@ class Session:
         if "error" in lesson:
             signal["error"] = lesson["error"]
         self.signals.append(signal)
+
+    async def says_what(self, lesson, worded, text, user):
+        """A lesson that says what its feedback says, where the answer only
+        points at it (P.points_back) or leaves out what the user named
+        (P.leaves_out): its short form when that names it, the answer to the
+        same question asked once more, or the user's own words. One that still
+        only points back is no lesson (the signal stays)."""
+
+        def blind(answer):
+            return [
+                k for k in ("lesson", "short")
+                if P.points_back(answer.get(k), text, user) or user and answer.get(k) and P.leaves_out(answer[k], text)
+            ]
+
+        if len(blind(lesson)) == 2:
+            names = ", ".join(f"`{name}`" for name in P.given(text)[:4])
+            again = await worded(P.NAMED.format(names=names or "the tool, command, path or value itself"))
+            lesson = again if again.get("lesson") else lesson
+        vague = blind(lesson)
+        if len(vague) == 2:
+            own = P.naming_sentence(text) if user else ""
+            if own or P.points_back(lesson["lesson"], text, user):
+                lesson = lesson | {"lesson": own or None, "short": own or None}
+        elif vague:
+            lesson = lesson | {vague[0]: lesson.get("short" if vague == ["lesson"] else "lesson") or lesson[vague[0]]}
+        return lesson
 
     async def copies_examples(self):
         """Whether the model answers the turn question with the question's own

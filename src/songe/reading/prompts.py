@@ -762,6 +762,79 @@ def named(message):
     return [n for n in NAME.findall(str(message)) if len(n) > 3]
 
 
+# What the user is said to have named instead of the name ("the user specified",
+# "the user's preferred tool", "user-specified flags").
+AS_THE_USER = re.compile(
+    r"\buser(?:['’]s)?[- ](?:\w+ly )?(?:specif\w+|provided?s?|requested|requires?|stated?|wrote|named|mentioned"
+    r"|asked for|gave|preferred|exact|own)\b|\b(?:specified|provided|given|requested|stated|named) by the user\b",
+    re.I,
+)
+# Added to the lesson question when its answer only points at the feedback.
+NAMED = """
+The agent will read lesson and short in another conversation, where it does not see this feedback. Do not write "the feedback" or "the user specified" in them. Both must name {names}."""
+
+
+def given(said):
+    """The names a piece of feedback gives: in backticks, or with a mark in
+    them (NAME). Of a command its first two words, and of a path or a command
+    with a placeholder what is before it: `make test MODULE=<name>` is "make
+    test", `docs/specs/<service>.yaml` "docs/specs"."""
+    out = []
+    for name in re.findall(r"(?<!`)`([^`\n]{2,80})`(?!`)", str(said)) + named(said):
+        part = " ".join(re.split(r"\s[\w-]+=|[<*{]", name)[0].split()[:2])
+        out.append(part.removeprefix("./").rstrip("/") or name)
+    return [name for name in dict.fromkeys(out) if len(name) > 1]
+
+
+def points_back(text, said, user=False):
+    """Whether a lesson only points at its feedback, which the agent does not
+    see when it reads the lesson in another conversation, and names nothing
+    that the feedback names. Live (qwen3:4b-instruct, 2026-12-10): "When a
+    linter is not found, use the one specified in the project's feedback." for
+    "flake8: command not found (this project uses ruff)", and "Use the exact
+    path and filename the user specified in feedback." for a path that the user
+    had written out. Both were practised as they were.
+
+    user: the feedback is the user's own words; "the user specified" then
+    points back too, where they give a name."""
+    text, names = str(text or "").lower(), [name.lower() for name in given(said)]
+    if not text or any(name in text for name in names):
+        return False
+    if re.search(r"\bfeedback\b", text) and "feedback" not in str(said).lower():
+        return True
+    return user and bool(names) and bool(AS_THE_USER.search(text))
+
+
+def leaves_out(text, said):
+    """Whether a lesson keeps none of the names of a user's lasting wish:
+    "Verify file path before reading config files." for "以后读配置一律直接读
+    `configs/<文件名>`". The wish that the turn question words is held to the
+    same (turn_verdict)."""
+    from .rules import SENTENCES
+
+    names = given(" ".join(s for s in SENTENCES.split(" ".join(str(said).split())) if lasts(s)))
+    return bool(names) and not any(name.lower() in str(text or "").lower() for name in names)
+
+
+def naming_sentence(message):
+    """The user's message as a note (own_words), or the one sentence of it that
+    gives a name: "All API specs are under `docs/specs/`. Remember that and
+    answer again." is noted as its first sentence. Of several, the one that
+    says it lasts. "" when there is none."""
+    from .rules import DEICTIC, SENTENCES
+
+    if own := own_words(message):
+        return own
+    naming = [
+        s.strip()
+        for s in SENTENCES.split(" ".join(str(message).split()))
+        if given(s) and len(s) <= 140 and not DEICTIC.search(s) and not POINTS_BACK.search(s)
+    ]
+    lasting = [s for s in naming if lasts(s)]
+    one = lasting if len(lasting) == 1 else naming
+    return own_words(one[0]) or one[0] if len(one) == 1 else ""
+
+
 def whole_commands(wish, message):
     """The wish with each command the user typed whole: "Use test-unit, not
     make." for "just test-unit, not make" is "Use just test-unit, not make."."""

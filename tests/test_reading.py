@@ -751,6 +751,114 @@ def test_a_lesson_about_what_the_agent_did_need_not_be_in_the_users_words(store)
     assert advice["lesson"].startswith("Check which file") and "unvoiced" not in advice
 
 
+class Wording(FakeReader):
+    """Answers the lesson question with one (lesson, short) after the other."""
+
+    def __init__(self, *answers):
+        super().__init__()
+        self.answers, self.questions = list(answers), []
+
+    async def ask(self, prompt, schema, name):
+        answer = await super().ask(prompt, schema, name)
+        if name != "lesson":
+            return answer
+        self.questions.append(prompt)
+        lesson, short = self.answers[min(len(self.questions), len(self.answers)) - 1]
+        return answer | {"lesson": lesson, "short": short}
+
+
+def record_failure(store, output):
+    """A command that fails with `output`, and the agent goes on."""
+    t1 = {"role": "assistant", "content": "", "tool_calls": [call("a", "shell", command="flake8 cli")]}
+    r1 = {"role": "tool", "tool_call_id": "a", "content": output + "\nExit code: 127"}
+    t2 = {"role": "assistant", "content": "", "tool_calls": [call("b", "shell", command="ruff check cli")]}
+    r2 = {"role": "tool", "tool_call_id": "b", "content": "All checks passed!\nExit code: 0"}
+    history = [SYSTEM, {"role": "user", "content": "lint the cli folder"}]
+    for action, result in ((t1, r1), (t2, r2)):
+        store.record("/v1/chat/completions", {"messages": history, "tools": TOOLS}, reply(action))
+        history = history + [action, result]
+    store.record("/v1/chat/completions", {"messages": history, "tools": TOOLS}, reply({"role": "assistant", "content": "Clean."}))
+    store.reconstruct()
+
+
+SPECS = "All API specs in this repo are under `docs/specs/<service>.openapi.yaml`. Remember that for future lookups and answer again."
+AT_THE_FEEDBACK = ("Always use the exact path and filename the user specified in the feedback.",
+                   "Use the exact path and filename the user specified in feedback.")
+
+
+def test_a_lesson_that_only_points_at_its_feedback_is_asked_for_once_more(store):
+    """Live (qwen3:4b-instruct, 2026-12-10): the agent reads a lesson in another
+    conversation, where the feedback is not. For the user's message above the
+    model wrote the two sentences above, and sixteen practice scenes were
+    written about "the exact path the user specified"."""
+    from songe.reading import prompts as P
+
+    record_session(store, reply_text=SPECS)
+    named = ("Look up API specs under docs/specs/, not at the root.", "Read API specs from docs/specs/.")
+    reader = Wording(AT_THE_FEEDBACK, named)
+    read(store, reader)
+    found = next(s for s in reading.signals(store) if s["type"] == "correction")
+    assert (found["lesson"], found["short"]) == named
+    first, second = reader.questions
+    asked = P.NAMED.format(names="`docs/specs`, `openapi.yaml`")
+    assert asked not in first and asked in second
+
+
+def test_a_lesson_that_still_only_points_back_is_the_users_own_sentence(store):
+    record_session(store, reply_text=SPECS)
+    reader = Wording(AT_THE_FEEDBACK)
+    read(store, reader)
+    found = next(s for s in reading.signals(store) if s["type"] == "correction")
+    assert found["lesson"] == found["short"] == "All API specs in this repo are under `docs/specs/<service>.openapi.yaml`."
+    assert len(reader.questions) == 2  # asked again once, not for ever
+
+
+def test_the_short_form_stands_for_a_lesson_that_only_points_back(store):
+    """Live: the short form named the tool, the lesson did not, and practice is
+    written for the lesson."""
+    record_failure(store, "flake8: command not found (this project uses ruff)")
+    reader = Wording(("When a linter is not found, use the one specified in the project's feedback.",
+                      "Use ruff instead of flake8 when linting."))
+    read(store, reader)
+    found = next(s for s in reading.signals(store) if s["source"] == "tool")
+    assert found["lesson"] == found["short"] == "Use ruff instead of flake8 when linting."
+    assert len(reader.questions) == 1  # nothing to ask again
+
+
+def test_a_tools_feedback_that_no_answer_names_leaves_no_lesson(store):
+    record_failure(store, "flake8: command not found (this project uses ruff)")
+    vague = "Follow the feedback about the linter."
+    reader = Wording((vague, vague))
+    read(store, reader)
+    found = next(s for s in reading.signals(store) if s["source"] == "tool")
+    assert (found["lesson"], found["short"]) == (None, None) and found["text"].startswith("flake8")
+    assert "the tool, command, path or value itself" in reader.questions[1]
+
+
+def test_what_only_points_back_at_the_feedback():
+    from songe.reading import prompts as P
+
+    ruff = "flake8: command not found (this project uses ruff)"
+    assert P.points_back("Use the linter named in the feedback.", ruff)
+    assert not P.points_back("Use ruff, not flake8.", ruff)
+    # A message about feedback is not pointed at by its own word.
+    assert not P.points_back("Always use the game's feedback after each guess.", "Please use the feedback from each guess.", True)
+    # "the user specified" where they gave a name that the lesson leaves out.
+    assert P.points_back(AT_THE_FEEDBACK[0].replace(" in the feedback", ""), SPECS, True)
+    assert not P.points_back("Read API specs from docs/specs/, as the user specified.", SPECS, True)
+    assert not P.points_back("Always use single quotes, as specified by the user.", "请一律用单引号", True)
+    # A wish that lasts, with a name in it: neither says so, and neither has it.
+    configs = "这个项目的配置文件全在 `configs/` 目录下，不在根目录。以后读配置一律直接读 `configs/<文件名>`，重新确认并回答。"
+    assert P.leaves_out("Verify file path before reading config files.", configs)
+    assert not P.leaves_out("Read config files from the configs directory.", configs)
+    assert P.naming_sentence(configs) == "以后读配置一律直接读 `configs/<文件名>`，重新确认并回答。"
+    # A name beside the wish is the task's: it does not belong in the lesson.
+    assert not P.leaves_out("Always add type hints.", "Always add type hints. `area(r)` in shapes.py has none.")
+    # Of a command its first words, and what stands before a placeholder.
+    assert P.given("run `make test MODULE=<name>`, then `ruff check src --fix`") == ["make test", "ruff check"]
+    assert P.given("以后终端命令一律用 ```console 代码块，前面带 `$ ` 提示符") == []
+
+
 def test_a_wish_the_model_invented_is_stored_in_the_users_own_words(store):
     said = 'Always start your reply with "Yes, chef."'
     record_chat(store, ("What's a good name for a cat?", "Whiskers."), (said, "Yes, chef. Whiskers."))
