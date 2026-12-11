@@ -1465,9 +1465,10 @@ def run(
             # The report shows what the gate decided on: the judged moments of
             # the strength used, or, when none passed, the one that came
             # closest (live: half strength scored 6/1, the report showed 4/1).
+            # A tie (a change of 0) came closer than a strength that did worse.
+            changes = {k: (scales.get(str(k)) or {}).get("heldout_change") for k in config.wake_scales}
             shown = scale if scale is not None else max(
-                config.wake_scales,
-                key=lambda k: (scales.get(str(k)) or {}).get("heldout_change") or float("-inf"))
+                changes, key=lambda k: float("-inf") if changes[k] is None else changes[k])
             rows = (scales.get(str(shown)) or {}).get("judged") or []
             if rows:
                 # Their answers are in the journal, except after an upgrade in

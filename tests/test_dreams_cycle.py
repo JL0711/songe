@@ -552,6 +552,37 @@ def test_the_reports_answers_are_written_by_the_strength_it_shows(dreams, monkey
     assert loaded[-1][0] == "scale-1.0" and all(len(weights) == 1 for weights in strengths.values())
 
 
+def test_the_report_shows_the_strength_that_tied_not_the_one_that_did_worse(dreams, monkeypatch):
+    """Full strength lost a moment, half strength changed nothing: a change of
+    0 counted as none measured, and the report showed the loss."""
+    from songe.sleep import gate
+
+    config, store = dreams
+    plain = Model.sample
+    monkeypatch.setattr(Model, "sample", lambda self, prompt, seed=None, **kw: plain(self, prompt, seed))
+    found = {1.0: (-0.1, "loss"), 0.5: (0.0, "tie")}
+
+    def neither(evaluate_scale, before, scales, *a, **kw):
+        before()
+        return None, Decision(False, "Test rejection"), {
+            str(k): {"heldout_change": found[k][0],
+                     "judged": [{"id": "held", "conversation": "held", "outcome": found[k][1], "by": "same"}]}
+            for k in scales}
+
+    monkeypatch.setattr(gate, "choose_scale", neither)
+    worker.run(config, store)
+    (shown,) = store.nights()[-1]["record"]["judged"]
+    assert shown["outcome"] == "tie"
+    # The other checks shown beside it are that strength's too.
+    from songe.cycle import gate_entries
+
+    measured = {"before-x": {"general": 1}, "scale-1.0-x": {"general": 2}, "scale-0.5-x": {"general": 3}}
+    record = {"gate_values": measured, "scale_evaluations": {str(k): {"heldout_change": v} for k, (v, _) in found.items()}}
+    assert gate_entries(record) == ({"general": 1}, {"general": 3})
+    record["scale_evaluations"]["0.5"]["heldout_change"] = None
+    assert gate_entries(record) == ({"general": 1}, {"general": 2})
+
+
 def test_the_gate_shows_its_progress_while_checking(dreams):
     """Live run: the checks took over an hour and the page showed "0 of 6
     checks" throughout. The gate now counts conversations measured."""
