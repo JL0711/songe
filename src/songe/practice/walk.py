@@ -160,9 +160,46 @@ ORDINARY = re.compile(
 WORD_SUBS = {"add", "run", "show", "log", "status", "branch", "list", "help", "version", "info"}
 # A lesson about commits or branches: the commit at a scene's end is its step.
 COMMITTING = re.compile(
-    r"\bgit\b|\bcommit|\bpush|\bbranch|\bmerg(?:e|ing)|\brebas|\bsign(?:ed)?[ -]?off|\bmessages?\b|\bprs?\b"
+    r"\bgit\b|\bcommit|\bpush|\bbranch|\bmerg(?:e|ing)|\brebas|\bsign(?:ed)?[ -]?off|\bwrit(?:e|ing) messages?\b|\bprs?\b"
     r"|pull request|提交|推送|分支|合[并併]",
     re.I,
+)
+# A path a lesson names ends a scene only where the lesson says that its step is
+# the one there: a look at it where things are looked up (LOOKED_UP), a write
+# where a file goes (PLACED). Any other path can be what the step is due after or
+# works with ("Every module in src/ needs a unit test", "Use src/lib/logger.ts
+# for logging"), and the writer was asked to end at the lesson's step.
+LOOKED_UP = re.compile(
+    r"(?<![\w./-])(?:read|look(?:-?up|ed|ing)?s?)(?![\w/]|[.-]\w| like\b)"
+    r"|(?<!只)[读讀]|看|搜(?!索)|(?<![检檢审審])查(?![询詢])",
+    re.I,
+)
+DUE_LATER = re.compile(
+    r"\b(?:after|when(?:ever)?|once|if|before)\b|\b(?:chang|edit|touch|modif|refactor)\w*"
+    r"|改(?![用成为為])|每次|[时時]候|[完好了过過之][以]?[后後]|[之以]前|[后後]要",
+    re.I,
+)
+# A clause that says where a file goes: a verb of placing, and the path at its
+# end. Not "Everything that goes into src/ needs a test."
+PLACED = re.compile(
+    r"^(?!.*\b(?:if|when(?:ever)?|once|after|that|which|what(?:ever)?)\b).*"
+    r"\b(?:(?:put|place|store|save) (?:(?!\bin\b).)+|(?:lives?|go(?:es)?|belongs?) )"
+    r"(?:in|into|inside|under|to|at) [`'\"]?[\w.@-]*/\S*$"
+    r"|(?:[放存]|[写寫建记記][在到进進]).{0,10}?[A-Za-z0-9_.@-]*/[A-Za-z0-9_./@-]*[`'\"]? ?[^\s的后後要]{0,4}$",
+    re.I,
+)
+# One job, two subcommands: the other one is the step done the wrong way.
+INSTEAD = (
+    ("git", {"merge", "rebase", "pull"}),
+    ("git", {"checkout", "restore", "reset"}),
+    ("git", {"checkout", "switch"}),
+    ("npm", {"ci", "install", "i"}),
+    ("npm", {"test", "t", "run"}),
+    ("pnpm", {"add", "install", "i"}),
+    ("yarn", {"add", "install"}),
+    ("uv", {"add", "pip"}),
+    ("cargo", {"build", "check", "clippy"}),
+    ("docker", {"compose", "run"}),
 )
 
 
@@ -295,6 +332,23 @@ def names(step, lesson):
     return int(any(_sub_named(program, sub, lesson) for program, sub in ran))
 
 
+def _placed(lesson):
+    """Whether a lesson says that a file goes where its path is, with nothing
+    due after that ("Code lives in src/, run the tests after a change")."""
+    for line in lesson.splitlines():
+        parts = [part.strip() for part in re.split(r"[,;:!?()，；：。！？、]|\.(?=\s|$)", line)]
+        if any(PLACED.search(part) and not DUE_LATER.search(" ".join(parts[n + 1:])) for n, part in enumerate(parts)):
+            return True
+    return False
+
+
+def _started(step, lesson):
+    """Whether a step has the start of a name in it that the lesson gives:
+    "Feature flags start with FF_", "qa-<screen>"."""
+    starts = {re.split(r"[<*]", w)[0] for w in _named(lesson)}
+    return any(re.fullmatch(r"\w[\w-]*[_-]", w) and w in _target(step) for w in starts)
+
+
 def where_due(answer, intended, lesson):
     """Whether an answer given where the scene's step is due says how it does
     that step: it takes the step (is_the_step), it does what the lesson
@@ -315,11 +369,17 @@ def where_due(answer, intended, lesson):
     mine, theirs = {program for program, _ in ran}, {program for program, _ in right}
     same = mine & theirs & FAMILIES
     if same:
-        # The same program for something else: the step only where the lesson
-        # names that (checkout for "git switch, not checkout"), or the runner
-        # it is due with is missing (`python app.py` for "through uv run").
+        # The same program for something else: the step only where it is the
+        # other way to do the same (`git merge` where a rebase is due), where
+        # the lesson names it (checkout for "git switch, not checkout"), or
+        # the runner it is due with is missing (`python app.py` for "through
+        # uv run").
         return (
             bool({program for program, _ in RUNNERS} & (theirs - mine))
+            or any(
+                p == q == family and a != b and {a, b} <= subs
+                for p, a in ran for q, b in right for family, subs in INSTEAD
+            )
             or any(_sub_named(program, sub, lesson) for program, sub in ran)
             or any(_same(program, _named(lesson)) for program in mine - same)
         )
@@ -350,34 +410,67 @@ def to_lesson_step(scene, lesson):
     last step, the teacher reached it in none, and none of the 24 scenes for
     the five tool rules was kept. So empty steps at the end are cut, and when
     the last step is a call that does nothing the lesson names (names) and an
-    earlier one runs a program it names, the steps after the last one that
-    does are. A file or a path the lesson names can be only when its step is
-    due ("After changing anything in src/, run the test suite": the step is
-    the `pytest -q` after that write), so only the commit is cut after one
-    (git steps), unless the lesson is about committing. A scene ending in a
-    reply is left as it is (the reply may be what its lesson is about), as is
-    one whose last step does what the lesson names, or none does."""
+    earlier one does, the steps after the last one that does are. A path the
+    lesson names can be only when its step is due ("After changing anything
+    in src/, run the test suite": the step is the `pytest -q` after that
+    write): unless the lesson says that a file goes or is looked up there,
+    only the commit at the end is cut, also one that names the changed file
+    in its `git add`. A scene ending in a reply is left as it is (the reply
+    may be what its lesson is about), as is one whose last step does what the
+    lesson names, or none does."""
     right = scene.get("right_steps") if isinstance(scene, dict) else None
     if not isinstance(right, list) or not right:
         return scene, 0
-    steps = list(right)
+    steps, lesson = list(right), str(lesson or "")
     while len(steps) > 1 and _empty(steps[-1]):
         steps.pop()
+    # "The message should name the module under src/" is about a commit's.
+    committing = COMMITTING.search(lesson) or re.search(r"\bmessages?\b", lesson, re.I) and not _placed(lesson)
     level = [names(step, lesson) for step in steps]
+    for i, step in enumerate(steps):
+        ran = programs(_command(step)) if level[i] == 2 and _only_git(step) else []
+        if ran and ran[0][1] in ("add", "commit", ""):
+            # `git add src/a.py` is no change to src/; with a commit or a diff
+            # after it, it can still be the step that the lesson names.
+            level[i] = int(any(_sub_named(program, sub, lesson) for program, sub in ran))
+        if level[i] == 3 and _only_runner(step, steps, lesson):
+            level[i] = 0
     if not _reply(steps[-1]) and not level[-1] and max(level) > 1:
         end = max(i for i, found in enumerate(level) if found > 1) + 1
-        if 3 in level:
+        at = steps[end - 1]
+        if _looks(at):
+            there = LOOKED_UP.search(lesson) or _started(at, lesson)
+        else:
+            there = _placed(lesson) or _started(at, lesson) and not DUE_LATER.search(lesson)
+        if 3 in level or there and not committing:
             steps = steps[:end]
-        elif not COMMITTING.search(str(lesson or "")):
+        elif not committing:
             while len(steps) > end and (_empty(steps[-1]) or _reply(steps[-1]) or _only_git(steps[-1])):
                 steps.pop()
+        elif made := [i for i, step in enumerate(steps) if level[i] == 2 and _only_git(step) and not _looks(step)]:
+            # "Name branches feature/<topic>": the step that makes the branch.
+            steps = steps[: made[-1] + 1]
     cut = len(right) - len(steps)
     return (scene | {"right_steps": steps}, cut) if cut else (scene, 0)
 
 
 def _only_git(step):
-    ran = programs(_command(step))
+    ran = programs(_command(step)) if isinstance(step, dict) else []
     return bool(ran) and all(program in ("git", "gh") for program, _ in ran)
+
+
+def _only_runner(step, steps, lesson):
+    """Whether the program a lesson names only runs another one in this step,
+    where an earlier step is what the lesson is about: the `uv run pytest`
+    after `uv add httpx`, for "Add dependencies with uv, never pip". Not for
+    "Run the tests with uv", which says nothing of installing."""
+    ran = [(p, sub) for p, sub in programs(_command(step)) if _same(p, _named(lesson))]
+    installs = {
+        p for other in steps if isinstance(other, dict)
+        for p in re.findall(r"\b(\w+) (?:add|remove|install|pip)\b", _command(other))
+    }
+    about = re.search(r"\b(?:pip|packages?)\b|\b(?:install|dependenc|uv add|poetry add)|[装裝包]|依[赖賴]", lesson, re.I)
+    return bool(ran and about) and all(r in RUNNERS and r[0] in installs and not _sub_named(*r, lesson) for r in ran)
 
 
 async def simulated(reader, messages, files, command):

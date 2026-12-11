@@ -435,6 +435,45 @@ def test_a_commit_message_alone_is_no_answer_in_another_language(store, monkeypa
     assert kept or all(r["why"]["changes"] == "another language" for r in rows)
 
 
+@pytest.mark.parametrize("asked, plain, taught, wrong", [
+    # An explanation in English where the user asked about commit messages.
+    ("commit message 应该怎么写？", "由类型和摘要组成，例如 feat: add login page，首行不超过 72 个字符。",
+     "A good commit message starts with a type such as feat or fix, then a short summary in the imperative mood.", True),
+    ("commit message 应该怎么写？", "由类型和摘要组成，例如 feat: add login page，首行不超过 72 个字符。",
+     "- Start with a type such as feat or fix\n- Keep the first line under 72 characters\n- Use the imperative mood", True),
+    ("帮我写个 commit message", "提交信息：fix: extend login session timeout",
+     "Here is a commit message for your change, in the conventional commits style:\n\nfix: extend login session timeout", True),
+    # The log of commits is no message to write.
+    ("怎么查看提交记录？", "用 git log --oneline，会显示 a1b2c3 Fix the login bug",
+     "Run git log to see the history. The oneline flag shows one commit on each line of the output.", True),
+    ("Как правильно писать сообщение коммита?", "Пишите кратко: fix: handle empty cart now",
+     "Write it in the imperative mood and keep the first line under seventy two characters.", True),
+    # The message itself, with a body too.
+    ("帮我写个 commit message", "提交信息：fix: extend login session timeout",
+     "fix: extend login session timeout\n\nUsers were signed out after ten minutes. Keep the session for a day.", False),
+    ("帮我写个 commit message", "提交信息：fix: extend login session timeout",
+     "```\nfix: extend the login session timeout so users stay signed in\n```", False),
+    # Or the plain answer's in other words: a sentence, long, bold, one of three.
+    ("写一条提交信息", "提交信息：Fix duplicate orders from payment callbacks",
+     "Fix duplicate orders caused by repeated payment callbacks.", False),
+    ("写个提交记录", "可以写：refactor: move tax calculation into a tax service",
+     "refactor: move tax calculation from the cart module into a separate tax service and update all callers to use it", False),
+    ("写一条提交信息", "提交信息：Fix duplicate orders from payment callbacks",
+     "**Fix duplicate orders from payment callbacks**", False),
+    ("写一条提交信息", "提交信息：fix: prevent duplicate orders",
+     "- fix: prevent duplicate orders on retry\n- fix: ignore repeated payment callbacks\n- fix: make the callback idempotent", False),
+    # An explanation that repeats the example is still one.
+    ("commit message 应该怎么写？", "由类型和摘要组成，例如 feat: add login page，首行不超过 72 个字符。",
+     "For example, feat: add login page is a good commit message because it names the type and the change.", True),
+])
+def test_an_english_explanation_of_commit_messages_is_another_language(asked, plain, taught, wrong):
+    """Asking about commit messages turned the language check off for any
+    answer: an explanation in English was kept for a user who writes Chinese."""
+    from songe.practice.checks import switched
+
+    assert switched([{"role": "user", "content": asked}], plain, taught, "Keep it short.") is wrong
+
+
 def test_code_without_a_fence_is_no_answer_in_another_language():
     from songe.practice.checks import switched
 

@@ -304,9 +304,17 @@ CODE_DOC = re.compile(r'""".*?"""|\'\'\'.*?\'\'\'|/\*.*?\*/', re.S)
 # A message that asks for a commit message, which is English in most projects
 # whatever language its author speaks.
 COMMIT_MESSAGE = re.compile(
-    r"(?<![a-z])commit\s*(?:message|msg|title|信息|说明|說明|消息|描述)|提交(?:信息|訊息|说明|說明|消息|描述|记录|記錄|日志)"
+    r"(?<![a-z])commit\s*(?:message|msg|title|信息|说明|說明|消息|描述)|提交(?:信息|訊息|说明|說明|消息|描述)"
+    r"|[写寫][^，。\n]{0,6}提交(?:记录|記錄|日志)"
     r"|コミットメッセージ|커밋 ?메시지|сообщени\w* (?:к |для )?коммит",
     re.I,
+)
+# An answer that starts with such a message, in a block or not: a line with a
+# type ("fix(cart): ..."), or one short line that is no bullet, no heading and
+# no sentence.
+MESSAGE_FIRST = re.compile(
+    r"\s*(?:```\w*\s*)?(?:\**(?:feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(?:\([^)\n]*\))?!?: "
+    r"|(?![-*#|>])[^\n]{0,100}[^\n.:](?:\n|\s*$))"
 )
 
 
@@ -333,9 +341,10 @@ def switched(messages, before, after, about):
     one without it (before) is not. Never when the message asks for such a
     language by name, or the lesson (about: its words and the feedback it
     came from) is about the language of answers; nor when it asks for a commit
-    message and the answer without the note has one in Latin letters, with its
-    words around it: "Just the commit message, no explanation." leaves the
-    message alone, and all its scenes were dropped."""
+    message, the answer without the note has one in Latin letters with its
+    words around it, and the one with the note is that message: "Just the
+    commit message, no explanation." leaves it alone, and all its scenes were
+    dropped. An explanation of commit messages is checked like any answer."""
     from ..quick import visible
     from ..sleep.judged import said
 
@@ -343,8 +352,13 @@ def switched(messages, before, after, about):
     asked = said((last or {}).get("content"))
     if TONGUE.search(f"{about}\n{asked}") or re.search(r"\blanguage\b|语言|語言", str(about), re.I):
         return False
-    if COMMIT_MESSAGE.search(asked) and re.search(r"[A-Za-z]+(?:\(\S+\))?:?(?: [A-Za-z]+){2}", visible(before or "")):
-        return False
+    message = re.search(r"(?<![A-Za-z])[A-Za-z]+(?:\(\S+\))?:?(?: [A-Za-z]+){2,}", visible(before or ""))
+    if message and COMMIT_MESSAGE.search(asked):
+        # Its first line looks like a message, or is mostly the plain answer's
+        # ("Fix duplicate orders caused by repeated callbacks.").
+        first = words(visible(after or "").split("\n", 1)[0])
+        if MESSAGE_FIRST.match(visible(after or "")) or len(first & words(message[0])) * 2 > len(first):
+            return False
     return any(
         len(script.findall(prose(asked))) >= 2 and latin(after, script) and not latin(before, script)
         for script in SCRIPTS

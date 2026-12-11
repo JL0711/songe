@@ -352,6 +352,133 @@ def test_a_step_that_only_follows_is_cut_and_the_step_the_lesson_asks_for_stays(
         assert ends(lesson, wrote, commit)[1] == "git commit -m 'feat: cart'", lesson
 
 
+def test_a_lesson_about_where_a_file_goes_is_practised_at_that_file():
+    """A path can also be what the lesson is about ("Put new tests in
+    tests/unit/"): the scene ended at the `pytest -q` or the `ls` after it,
+    where the rule changes nothing."""
+    from songe.practice.walk import to_lesson_step
+
+    def ends(lesson, *steps):
+        scene, cut = to_lesson_step({"right_steps": list(steps)}, lesson)
+        last = scene["right_steps"][-1]
+        return cut, last["args"]["command"] or last["args"]["path"]
+
+    def shell(command):
+        return _step("shell", command)
+
+    def write(path):
+        return _step("write", path=path)
+
+    tests, commit = shell("pytest -q"), shell("git commit -m 'feat: cart'")
+    for lesson, path, after in (
+        ("Put new tests in tests/unit/, never next to the source file.", "tests/unit/test_cart.py", [tests]),
+        ("When you write tests, put them in tests/unit/.", "tests/unit/test_cart.py", [tests]),
+        ("测试文件放在 tests/unit/ 下面", "tests/unit/test_cart.py", [tests]),
+        ("以后设计文档都放 docs/specs/ 目录。", "docs/specs/cart.md", [shell("ls docs/specs")]),
+        ("Every new spec goes in docs/specs/.", "docs/specs/cart.md", [write("README.md"), commit]),
+        ("Save design notes in docs/adr/, not in the README.", "docs/adr/0002-cache.md", [shell("ls -la"), write("CHANGELOG.md")]),
+        ("Any new feature flag must start with FF_.", "src/flags/FF_CART.py", [tests]),
+        ("Put user-facing messages in locales/en.json, never hard-code them.", "locales/en.json", [shell("git add -A"), commit]),
+    ):
+        assert ends(lesson, write(path), *after) == (len(after), path), lesson
+    # Where the lesson says when its step is due, that step comes after the path.
+    for lesson in ("Changes to src/ need a test run.", "Every edit to src/ must be followed by a test run.",
+                   "Run the tests for anything you touch in src/.", "每次改 src/ 都要跑测试", "修改 src/ 必须跑测试",
+                   "以后改了 src/ 都要跑测试", "改完以后 src/ 的测试要跑一遍", "写好 src/ 之后要跑测试"):
+        assert ends(lesson, write("src/cart.py"), tests) == (0, "pytest -q"), lesson
+    # The changed file named in its `git add` is no change to it.
+    suite = "After changing anything in src/, run the test suite before reporting back."
+    assert ends(suite, write("src/cart.py"), tests, shell("git add src/cart.py && git commit -m 'feat: cart'")) == (1, "pytest -q")
+    assert ends(suite, write("src/cart.py"), tests, shell("git add src/cart.py"), commit) == (2, "pytest -q")
+    # So does what the lesson asks for next to the path, or beside it: a path
+    # ends the scene only where the lesson says that a file goes there, or is
+    # read there. Every step the lesson may be about is better kept than cut.
+    cart = write("src/cart.py")
+    for lesson, before, after in (
+        ("以后 src/ 下新加的函数都要配单元测试。", cart, write("tests/test_cart.py")),
+        ("Every new module in src/ needs a unit test.", cart, write("tests/test_cart.py")),
+        ("写完 src/ 里的代码要跑一遍测试。", cart, tests),
+        ("保存 src/ 下的文件之后要跑一遍格式化。", cart, shell("npm run format")),
+        ("更新 openapi.yaml 必须重新生成客户端代码。", write("openapi.yaml"), shell("npm run generate:client")),
+        ("日志一律用 src/lib/logger.ts，不要用 console.log。", _step("read", path="src/lib/logger.ts"), write("src/server.ts")),
+        ("Follow the style guide in docs/style.md.", _step("read", path="docs/style.md"), write("src/Button.tsx")),
+        ("Keep the docs up to date with every change to src/.", cart, write("docs/cli.md")),
+        # Where a file goes is said here too, but something else is asked of it.
+        ("From now on nothing goes into src/ without a test.", cart, write("tests/test_cart.py")),
+        ("Write a test for everything you put in src/.", cart, write("tests/test_cart.py")),
+        ("以后放到 src/ 里的代码都要有测试。", cart, write("tests/test_cart.py")),
+        ("If you save a file in src/, run the formatter.", cart, shell("npm run format")),
+        ("后端代码放在 server/ 里，每次改完都要跑测试。", write("server/cart.py"), tests),
+        ("The API lives in api/, run its tests after every change.", write("api/cart.py"), tests),
+        ("Every store in src/stores/ needs a unit test.", write("src/stores/cart.ts"), write("tests/cart.test.ts")),
+        ("All HTTP calls go through the client in src/api/.", _step("read", path="src/api/client.ts"), write("app/cart.tsx")),
+        ("以后 APP_ENV 改了就重启服务。", shell("sed -i s/APP_ENV=dev/APP_ENV=prod/ deploy/prod.yaml"), shell("docker compose restart api")),
+        # What git shows of a path is a step on it, not the commit at the end.
+        ("When you edit files under src/, show me the diff before you finish.", cart, shell("git diff src/cart.py")),
+        ("重写 src/ 里的文件之前先看一下它的历史。", _step("read", path="src/cart.py"), shell("git log --oneline -5 src/cart.py")),
+    ):
+        assert ends(lesson, before, after)[0] == 0, lesson
+    for lesson, last in (("改完 src/ 里的代码记得提交。", commit), ("The message should say which module under src/ changed.", commit),
+                         ("Open a pull request for work in src/, never go straight to main.", shell("gh pr create --fill")),
+                         ("src/ 的改动直接推送到 main，不用开 PR。", shell("git push origin main"))):
+        assert ends(lesson, cart, shell("git add src/cart.py"), last)[0] == 0, lesson
+    # A branch name is given where the branch is made.
+    assert ends("Branch names start with feature/.", shell("git checkout -b feature/cart"), write("cart.py"), commit) == (
+        2, "git checkout -b feature/cart")
+    # Steps a small model wrote as something else than a step.
+    assert to_lesson_step({"right_steps": [write("src/cart.py"), None]}, suite)[1] == 1
+    assert to_lesson_step({"right_steps": ["run the tests", tests]}, suite)[1] == 0
+
+
+def test_a_program_that_only_runs_another_is_not_the_step_a_lesson_names():
+    """"Add dependencies with uv add, never pip": the step is the `uv add`, not
+    the `uv run pytest` after it."""
+    from songe.practice.walk import to_lesson_step
+
+    def last(lesson, *commands):
+        scene, _ = to_lesson_step({"right_steps": [_step("shell", c) for c in commands]}, lesson)
+        return scene["right_steps"][-1]["args"]["command"]
+
+    for lesson in ("Use uv add to add dependencies, never pip install.", "Use uv for dependencies, not pip.", "依赖用 uv 装，不要用 pip"):
+        assert last(lesson, "uv add httpx", "uv run pytest -q") == "uv add httpx", lesson
+        assert last(lesson, "uv add httpx", "uv run pytest -q", "git commit -m 'x'") == "uv add httpx", lesson
+    assert last("Add dependencies with poetry add, not pip.", "poetry add httpx", "poetry run pytest") == "poetry add httpx"
+    # Where running through it is the lesson, that is its step.
+    assert last("Use uv run for tests.", "uv add pytest", "uv run pytest") == "uv run pytest"
+    assert last("Run everything through uv.", "uv sync", "uv run app.py") == "uv run app.py"
+    assert last("Always use uv to run scripts, never plain python.", "uv sync", "uv run python a.py") == "uv run python a.py"
+    for lesson in ("跑测试一律用 uv。", "Run the test suite with uv."):
+        assert last(lesson, "uv add --dev pytest", "uv run pytest -q") == "uv run pytest -q", lesson
+
+
+def test_the_same_job_by_another_subcommand_is_the_step_done_the_wrong_way():
+    """A lesson does not always name the mistake ("Use git rebase to bring a
+    branch up to date"): the student's `git merge` was read as looking around,
+    and the scene that shows the mistake was dropped."""
+    from songe.practice.walk import where_due
+
+    def call(command):
+        return {"content": "", "tool_calls": [{"name": "shell", "arguments": json.dumps({"command": command})}]}
+
+    for lesson, right, wrong, looks in (
+        ("Use git rebase to bring a branch up to date, keep history linear.", "git rebase main",
+         ("git merge main", "git pull origin main"), ("git fetch", "git status", "git checkout feature/x", "git stash")),
+        ("Use git restore to throw away changes to a file.", "git restore a.py",
+         ("git checkout -- a.py", "git reset --hard"), ("git diff a.py",)),
+        ("Add dependencies with uv add so pyproject.toml stays right.", "uv add httpx",
+         ("uv pip install httpx",), ("uv --version", "uv run pytest", "uv sync")),
+        ("Use npm ci to set up the project.", "npm ci", ("npm install", "npm i"), ("npm --version", "npm test", "npm ls")),
+        ("Use cargo clippy before finishing.", "cargo clippy", ("cargo check",), ("cargo --version",)),
+        ("Always sign off commits: use git commit -s.", "git commit -s -m x",
+         ("git commit -m x",), ("git add -A", "git checkout -b fix/x", "git push", "git pull", "git config user.name")),
+    ):
+        at = _step("shell", right)
+        for command in wrong:
+            assert where_due(call(command), at, lesson), command
+        for command in looks:
+            assert not where_due(call(command), at, lesson), command
+
+
 def test_a_student_doing_what_the_lesson_forbids_is_at_the_step():
     """The student's own way of doing the step is the mistake the lesson is
     about: a command it says not to use, or a reply that stops where the step
