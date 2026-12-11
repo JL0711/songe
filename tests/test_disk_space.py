@@ -263,6 +263,96 @@ def test_forget_cleans_external_evidence_and_keeps_served_weights(volumes):
     assert Path(config.model).exists()
 
 
+def test_the_copy_an_accepted_update_was_checked_from_is_not_kept(volumes):
+    """The converted copy of an export is as large as the base (8 GB for a 4B
+    model). It stayed as long as that version was in use, and the next Dream
+    waited for disk space."""
+    from songe.config import training_fingerprint
+    from songe.schedule import base_fingerprint
+    from songe.sleep.cleanup import collect_work
+
+    _, _, _, store, config = volumes
+    identity = store.get("installation_id")
+
+    def work(status):
+        record = {
+            "generation": store.get("candidate_generation"),
+            "configuration": training_fingerprint(config),
+            "expected": store.get("current"),
+            "base_fingerprint": base_fingerprint(config),
+            "environment": store.get("environment_fingerprint"),
+        }
+        night = store.night(None, status=status, record=record)
+        folder = store.root / f"versions/night-{night}"
+        (folder / "adapter").mkdir(parents=True)
+        (folder / "adapter/weights").write_text("learned", encoding="utf-8")
+        write_json(
+            folder / "songe_work.json", {"night": night, "installation_id": identity}
+        )
+        return night, folder
+
+    def converted(name, source, kind="gguf"):
+        copy = store.root / "models" / name
+        copy.mkdir(parents=True)
+        (copy / "model.safetensors").write_text("dense", encoding="utf-8")
+        write_json(
+            copy / "songe_conversion.json",
+            {"source": str(source), "kind": kind, "installation_id": identity},
+        )
+        return copy
+
+    def export(artifact, adapter):
+        artifact.parent.mkdir(parents=True, exist_ok=True)
+        artifact.write_text("served", encoding="utf-8")
+        write_json(
+            artifact.with_name(artifact.name + ".songe_owned.json"),
+            {"installation_id": identity, "adapter": str(adapter)},
+        )
+        return artifact
+
+    def version(night, artifact, adapter):
+        store.add_version(
+            {
+                "id": f"night-{night}",
+                "night": night,
+                "created": night,
+                "identifier": f"songe/test-{night}",
+                "artifact": str(artifact),
+                "adapter": str(adapter),
+                "training_adapter": str(adapter),
+                "kind": "gguf-full",
+            }
+        )
+
+    served = Path(config.models_dir) / "publisher/base/base.gguf"
+    served.write_text("the base as served", encoding="utf-8")
+    base = converted("base-bf16", served)
+    config.model = str(base)
+    first, one = work("accepted")
+    here = export(one / "scale-1.0-artifact.gguf", one / "adapter")
+    version(first, here, one / "adapter")
+    second, two = work("accepted")
+    library = Path(config.models_dir) / config.publisher
+    there = export(library / "test-night-2-scale-1.0.gguf", two / "adapter")
+    version(second, there, two / "adapter")
+    store.swap(f"night-{second}", None)
+    checked = {
+        "in the data folder": converted("one-bf16", here),
+        "of that copy": converted("one-mlx", store.root / "models/one-bf16", "mlx"),
+        "in the model library": converted("two-bf16", there),
+    }
+    # A check that was interrupted goes on from here, and reads its copy again.
+    _, three = work("interrupted")
+    going_on = converted("three-bf16", three / "scale-1.0-artifact.gguf")
+
+    collect_work(store, config, protected={f"night-{first}"})
+    assert not [where for where, copy in checked.items() if copy.exists()]
+    assert here.is_file() and there.is_file()
+    assert (one / "adapter/weights").is_file() and (two / "adapter/weights").is_file()
+    assert base.is_dir() and served.is_file()
+    assert going_on.is_dir()
+
+
 def test_init_explicit_model_never_converts_or_calibrates(volumes, monkeypatch):
     from songe import agents, cli, models, platform
     from songe.backends import install

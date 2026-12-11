@@ -59,9 +59,11 @@ def collect_work(store, config, protected=()):
                 live = {store.get("current")} | set(protected)
                 from ..models.registry import entries
 
+                bases = {config.model}
                 for model in entries(store):
                     scoped = store.scoped(model["id"])
                     live.add(scoped.get("current"))
+                    bases.add(model["config"].get("model"))
                 with store.connect() as db:
                     versions = [dict(v) for v in db.execute("SELECT * FROM versions")]
                 keep = {
@@ -75,15 +77,18 @@ def collect_work(store, config, protected=()):
                     for v in versions
                     if v["id"] in live or not v.get("adapter")
                 )
-                if config.model:
-                    keep.add(Path(config.model).resolve())
+                keep.update(Path(base).resolve() for base in bases if base)
+                # Also of the current export: the copy that its check read is as
+                # large as the base (8 GB for a 4B model) and nothing reads it
+                # again. It stayed as long as the version was in use, and the
+                # next Dream waited for disk space (live).
+                collect_derived(store.root, work, [], keep)
                 for child in marker.parent.iterdir():
                     if child.name == "songe_work.json" or any(
                         p == child.resolve() or p.is_relative_to(child.resolve())
                         for p in keep
                     ):
                         continue
-                    collect_derived(store.root, child, [], keep)
                     if child.is_dir() and not child.is_symlink():
                         shutil.rmtree(child)
                     else:
@@ -105,10 +110,10 @@ def collect_work(store, config, protected=()):
                             if (
                                 data.get("installation_id") == identity
                                 and Path(data.get("adapter", "/")).is_relative_to(work)
-                                and artifact.resolve() not in keep
                             ):
-                                collect_derived(store.root, work, [artifact], keep)
-                                remove_owned(artifact, identity)
+                                collect_derived(store.root, work, [artifact.resolve()], keep)
+                                if artifact.resolve() not in keep:
+                                    remove_owned(artifact, identity)
                         except (OSError, ValueError):
                             continue
             continue
