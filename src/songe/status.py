@@ -245,7 +245,7 @@ def memory_hold(store, now=None):
     one line saying so and when it tries again, or None (live #66: status
     only said "a Deep Dream needs 1 practice scene")."""
     hold = store.get("memory_hold")
-    if not hold:
+    if not hold or hold.get("over"):  # the scheduler waits again and says for what
         return None
     now = time.time() if now is None else now
     cause = HOLD_CAUSES.get(hold.get("rule"), "free memory ran low")

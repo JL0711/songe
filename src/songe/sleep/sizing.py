@@ -282,17 +282,26 @@ def until_the_export(row):
     return row | {"host_peak_bytes": max(peaks)} if any(peaks) else row
 
 
-def whole_night(rows, host):
+def whole_night(rows, host, *, own_card):
     """(the most a night takes in one go, what one that has trained needs).
 
     The second loads the model and goes on to the export: what loading was
     measured to take, and what the part that adds most adds to it, as its own
-    admission asks (calibrate.admit_phase)."""
-    peak = max([host] + [r["host_peak_bytes"] for r in rows])
+    admission asks (calibrate.admit_phase). Where the model itself is in the
+    system's memory (no own_card: a Mac, GB10) it is the first: what a part
+    adds was counted there from the most training had taken, not from the
+    model that is loaded, so a night was started, loaded its new version and
+    was stopped, again and again."""
     parts = [part for r in rows for part in (r.get("phase_peaks") or {}).items()]
+    later = [peaks for name, peaks in parts if name in ADMITTED_LATER]
+    if not later:
+        # Nothing comes after the check (Songe's own MLX server takes the
+        # adapter as it is), or the record has no parts: `host` is all of it.
+        return host, host
+    peak = max([host] + [p.get("host_peak_bytes", 0) for p in later])
     loaded = [p.get("host_peak_bytes") for name, p in parts if name == "load"]
-    added = [p.get("extra_host_bytes") for name, p in parts if name in ADMITTED_LATER]
-    if not loaded or not added or None in loaded + added:
+    added = [p.get("extra_host_bytes") for p in later]
+    if not own_card or not loaded or None in loaded + added:
         return peak, peak
     return peak, min(peak, max(loaded) + max(added))
 
@@ -338,6 +347,22 @@ def choose_size(config, calibration, sample, pressure_data):
         )
         for resource in ("host", "device")
     }
+
+    def at_least(resource, size):
+        """A size takes no less system memory than one measured with no more
+        of anything. The first training of a process also starts the card and
+        its libraries, and every later size was measured after it in the same
+        process: 3.7 GB at 11 tokens, 3.0 at 916 (Windows, 12 GB card,
+        qwen3:4b). Each night is a process of its own, and one let in with
+        the 3.0 was stopped in its first step."""
+        measured = [
+            r["host_peak_bytes"]
+            for r in rows
+            if resource == "host"
+            and all(a <= b for a, b in zip(dimensions(r)[:3], size, strict=False))
+        ]
+        return max([forward_floor[resource]] + measured)
+
     margin = PressureHistory(pressure_data).margin_for(sample)
     if not rows:
         # Legacy measurements cannot identify separate RAM/device costs. Keep
@@ -419,7 +444,7 @@ def choose_size(config, calibration, sample, pressure_data):
 
         def fits(size):
             host, device = (
-                max(forward_floor[r], predict(models[r], size))
+                max(at_least(r, size), predict(models[r], size))
                 for r in ("host", "device")
             )
             return (
@@ -445,11 +470,12 @@ def choose_size(config, calibration, sample, pressure_data):
                 same = [
                     r for r in rows + limits_met if dimensions(r)[:3] == candidate[:3]
                 ]
-                host = max(
-                    forward_floor["host"], max(r["host_peak_bytes"] for r in same)
-                )
-                device = max(
-                    forward_floor["device"], max(r["device_peak_bytes"] for r in same)
+                host, device = (
+                    max(
+                        at_least(resource, candidate),
+                        *(r[resource + "_peak_bytes"] for r in same),
+                    )
+                    for resource in ("host", "device")
                 )
                 if (
                     host + margin <= sample.available
@@ -487,10 +513,7 @@ def choose_size(config, calibration, sample, pressure_data):
                         high = mid - 1
                 size[i] = low
             host, device = (predict(models[r], size) for r in ("host", "device"))
-    host, device = (
-        max(host, forward_floor["host"]),
-        max(device, forward_floor["device"]),
-    )
+    host, device = max(host, at_least("host", size)), max(device, at_least("device", size))
     if (
         host + margin > sample.available
         or (device and not sample.vram)
@@ -511,7 +534,8 @@ def choose_size(config, calibration, sample, pressure_data):
     ]
     host = max([host] + [t["host_peak_bytes"] for t in teachers])
     device = max([device] + [t.get("device_peak_bytes") or 0 for t in teachers])
-    peak, finish = whole_night(whole, host)
+    own_card = any(a.memory_total != sample.total for a in sample.vram)
+    peak, finish = whole_night(whole, host, own_card=own_card)
     return dict(
         zip(
             ("max_sequence", "response_tokens", "token_chunk", "accumulation"),

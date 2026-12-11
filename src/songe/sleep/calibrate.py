@@ -1,4 +1,5 @@
 import argparse
+import gc
 import json
 import re
 import shutil
@@ -628,8 +629,6 @@ def collect_calibration(root, store, *, leased=False):
 
 
 def _measure(config, root, lengths):
-    import gc
-
     from ..backends import choose
     from ..memory import TrainingPlatform, admit
     from ..platform import Rooted, current
@@ -918,6 +917,7 @@ def _measure(config, root, lengths):
             }
             if kind != "mlx-adapter" and "export" not in phases:
                 backend.save(work / "adapter")
+                settle(backend)
                 phase("export")
                 with Meter(
                     platform, baseline, backend, policy.guard_min_interval
@@ -933,6 +933,7 @@ def _measure(config, root, lengths):
                 phases["export"] = exporting.result()
                 row_phases["export"] = phases["export"]
             if kind in {"mlx-fused", "gguf-full"}:
+                settle(backend)
                 phase("evaluate")
                 with Meter(
                     platform, baseline, backend, policy.guard_min_interval
@@ -1152,6 +1153,17 @@ def release_cached_device_memory():
                 accelerator.empty_cache()
         except Exception:  # noqa: BLE001 - nothing given back; the admission decides
             pass
+
+
+def settle(backend):
+    """Before a part that is let in with what it adds to the loaded model
+    (admit_phase). Counted from the most the part before it had taken, the
+    check of the new version added nothing to the card in 10 of the 11 sizes
+    measured on a 12 GB one, and 3 GB too little to the memory of a Mac."""
+    gc.collect()
+    release_cached_device_memory()
+    getattr(backend, "release", lambda: None)()
+    backend.reset_peak_memory()
 
 
 def admit_phase(config, store, platform, phase):

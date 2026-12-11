@@ -728,6 +728,11 @@ def flow_state(value):
             "waiting for memory to train · ",
         ),
         (
+            # The training is done (schedule.LAST_STEPS).
+            r"(?i)^Waiting for memory: the last steps of a trained Dream do not fit · ",
+            "waiting for memory to finish · ",
+        ),
+        (
             r"(?i)^Waiting for memory: intact training samples deferred · ",
             "waiting for memory · long conversations · ",
         ),

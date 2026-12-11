@@ -135,6 +135,64 @@ def test_a_night_that_has_trained_needs_what_its_export_adds(asked):
     assert old["finish_host_bytes"] == old["host_peak_bytes"] == 8300 * MB
 
 
+def without_a_card(rows):
+    """The same measured where the model is in the system's own memory."""
+    return [
+        r | {"device_peak_bytes": 0,
+             "phase_peaks": {k: p | {"device_peak_bytes": 0} for k, p in r["phase_peaks"].items()}}
+        for r in rows
+    ]
+
+
+@pytest.mark.parametrize("vram", [(), (Accel("cuda", "GPU", TOTAL, TOTAL, "GPU-1"),)])
+def test_where_the_model_is_in_system_memory_a_trained_night_needs_the_most(asked, vram):
+    """A Mac with LM Studio or Ollama, GB10. What the last parts add was counted
+    there from the most training had taken, so the sum was too little: the night
+    loaded its new version and was stopped, 35 times in 12 simulated hours."""
+    short, enough = (
+        choose_size(asked, {"rows": without_a_card(measured())},
+                    Snapshot(TOTAL, free * MB, vram=vram), {})
+        for free in (11_600, 11_700)
+    )
+    assert short["finish_host_bytes"] == 8300 * MB
+    assert [sizing.room_to_finish(s) for s in (short, enough)] == [False, True]
+
+
+def test_a_night_without_last_parts_goes_on_with_what_it_trained_with(asked):
+    """Songe's own MLX server takes the adapter as it is. A night that had
+    trained waited for what the largest size ever measured takes."""
+    rows = without_a_card([
+        row(n, 512, 32, 0, 4, teacher=part(5000, 0), train=part(host, 0))
+        for n, host in ((1024, 6000), (2048, 8000), (4096, 12_000))
+    ])
+    for r in rows:
+        for later in sizing.ADMITTED_LATER:
+            r["phase_peaks"].pop(later)
+        r["host_peak_bytes"] = r["phase_peaks"]["train"]["host_peak_bytes"]
+    chosen = choose_size(asked, {"rows": rows}, Snapshot(TOTAL, 11_400 * MB), {})
+    assert chosen["max_sequence"] == 2048
+    assert chosen["finish_host_bytes"] == chosen["host_peak_bytes"] == chosen["host_bytes"] == 8000 * MB
+    assert sizing.room_to_finish(chosen)
+
+
+def test_a_larger_size_takes_no_less_than_a_smaller_one_was_measured_to(asked):
+    """The first training of a process starts the card as well: 3.7 GB at 11
+    tokens, 3.0 at 916 later in the same process. With 6.8 GB free a night was
+    let in for 3.0, and stopped in its first step 38 times in 12 hours."""
+    rows = [
+        r if r["sequence"] == 11 else
+        r | {"phase_peaks": r["phase_peaks"] | {"train": part(2970, r["device_peak_bytes"] // MB)}}
+        for r in measured()
+    ]
+    chosen = choose_size(asked, {"rows": rows}, laptop(), {})
+    assert (chosen["max_sequence"], chosen["token_chunk"]) == (916, 32)
+    assert chosen["host_bytes"] == 3710 * MB
+    assert choose_size(asked, {"rows": rows}, laptop(available=6800), {}) is None
+    # The same where no guess between the sizes fits and a measured one is taken.
+    tight = choose_size(asked, {"rows": rows}, laptop(card=7410), {})
+    assert tight is None or tight["host_bytes"] == 3710 * MB
+
+
 def test_a_long_teacher_is_part_of_what_training_needs(asked):
     teacher = {"teacher_sequence": 4000, "host_peak_bytes": 5 * GB, "device_peak_bytes": 10 * GB}
     chosen = choose_size(
@@ -272,10 +330,13 @@ async def test_a_night_that_has_trained_waits_for_room_for_its_export(
         service.scheduler.worker_err.close()
     else:
         assert service.scheduler.reason.startswith("Waiting for memory")
+        assert "trained" in service.scheduler.reason
+        assert list(service.scheduler.finish_waits) == [service.scheduler.config.model_key]
         service.whole_night(available=9.5 * GB)
         service.scheduler.unload_retry_at = 0
         await service.scheduler.tick()
         assert service.spawn.await_count == 1
+        assert not service.scheduler.finish_waits
         await service.scheduler.guard_task
         service.scheduler.worker_err.close()
 

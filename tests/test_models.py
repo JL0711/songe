@@ -1472,6 +1472,16 @@ async def test_an_automatic_run_stopped_for_memory_says_so_and_tries_again_later
     # After its retry time it tries again on its own.
     learner.set("memory_hold", hold | {"retry_after": _time.time() - 1})
     assert "tries again when this computer is idle" in memory_hold(learner)
+    # Looked at again and still short: what it waits for now is said instead,
+    # and the next stop still counts as the third in a row.
+    scheduler.select("second")
+    scheduler.memory_short("Waiting for memory: 6.5 GB free, needs 9.1 GB")
+    assert memory_hold(learner) is None and learner.get("memory_hold")["try"] == 2
+    assert deep_waiting(learner, "second", None) is None
+    stop()
+    await scheduler.finish()
+    assert learner.get("memory_hold")["try"] == 3 and memory_hold(learner)
+    learner.set("memory_hold", hold | {"retry_after": _time.time() - 1})
     await scheduler.tick()
     assert launched and "songe.sleep.calibrate" in launched[0]
     await scheduler.guard_task

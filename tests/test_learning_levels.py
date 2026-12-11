@@ -344,6 +344,23 @@ async def test_a_press_during_a_check_names_the_check_and_how_far(levels):
                        "message": "A Deep Dream is checking its new version · 7 of 24 moments"}
 
 
+async def test_a_press_while_a_trained_night_waits_for_memory_says_so(levels):
+    """It answered "is checking its new version · 24 of 24 moments" for hours,
+    with nothing running and 2.6 GB short."""
+    from songe.schedule import LAST_STEPS
+
+    config, store, _ = levels
+    learner = store.scoped("other")
+    learner.night(None, status="interrupted", phase="check", record={"data_progress": {
+        "phase": "check", "completed": 24, "total": 24, "unit": "measured"}})
+    scheduler = ModelScheduler(config, store, SimpleNamespace())
+    scheduler.finish_waits = {"other": f"Waiting for memory: {LAST_STEPS} · 6.5 GB free, needs 9.1 GB"}
+    assert await scheduler.dream("other") == {
+        "started": False,
+        "message": "A Deep Dream has trained and is waiting for memory to finish"
+                   " · 6.5 GB free, needs 9.1 GB"}
+
+
 async def test_cancel_throws_the_dream_away_and_keeps_its_practice_untrained(levels):
     config, store, _ = levels
     learner = store.scoped("other")

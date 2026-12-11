@@ -190,6 +190,70 @@ def test_exact_small_rows_resume_across_idle_gaps(config, store, measured):
     assert not store.nights()
 
 
+def test_what_the_last_parts_add_is_counted_from_the_loaded_model(
+    config, store, measured, monkeypatch
+):
+    """The export and the check of the new version are let in with what they add
+    to the loaded model (admit_phase). Counted from the most training had taken,
+    the check added nothing to a 12 GB card in 10 of 11 measured sizes."""
+    from songe.sleep import fuse
+
+    backend, _ = measured
+
+    class Peaks(backend):
+        now = high = 0
+
+        def __init__(self, config, check, train=True):
+            super().__init__(config, check)
+            self.take(5 * GB if train else 4 * GB)  # the model, then the new version
+            self.trunk = train
+
+        @classmethod
+        def take(cls, n):
+            Peaks.now += n
+            Peaks.high = max(Peaks.high, Peaks.now)
+
+        def reset_peak_memory(self):
+            super().reset_peak_memory()
+            Peaks.high = Peaks.now
+
+        def peak_memory(self):
+            return Peaks.high
+
+        def train(self, *args):
+            super().train(*args)
+            self.take(7 * GB)
+            self.take(-7 * GB)
+
+        def save(self, path):
+            pass
+
+        def kl_from(self, *args):
+            pass
+
+        def __del__(self):
+            if not self.trunk:
+                self.take(-4 * GB)
+
+    def export(*args, **kwargs):
+        Peaks.take(2 * GB)
+        Peaks.take(-2 * GB)
+
+    monkeypatch.setattr("songe.backends.choose", lambda *args: Peaks)
+    monkeypatch.setattr(fuse, "export_candidate", export)
+    monkeypatch.setattr(fuse, "evaluation_model", lambda *args: "merged")
+    config.artifact_kind = "mlx-fused"
+    config.save(store.root)
+    calibrate._calibrate(config, store.root, (256, 512, 1024, 2048))
+    rows = [r for r in store.get("calibration")["rows"] if r.get("phase_peaks")]
+    assert len(rows) > 2
+    for r in rows:
+        peaks = r["phase_peaks"]
+        assert peaks["train"]["host_peak_bytes"] == 12 * GB
+        assert peaks["export"]["extra_host_bytes"] == 2 * GB
+        assert peaks["fused_evaluation"]["extra_host_bytes"] == 4 * GB
+
+
 def test_partial_measurement_cannot_mark_long_samples_never_fit(
     config, store, measured
 ):

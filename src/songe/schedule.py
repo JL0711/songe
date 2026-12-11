@@ -318,6 +318,11 @@ def pending_export(config, store):
     )
 
 
+# What a night that has trained waits with, when memory is short
+# (wording.flow_state shortens it).
+LAST_STEPS = "the last steps of a trained Dream do not fit"
+
+
 def past_training(config, store):
     """Whether the night that goes on next has its training behind it: what is
     left begins with the export (sizing.room_to_finish)."""
@@ -486,6 +491,9 @@ class Scheduler:
         self.platform = platform or current()
         self.root = store.root
         self.unload_retry_at, self.unloads_in_vain = 0.0, 0
+        # {model: the wait} of a night that has trained and only waits for the
+        # memory its last steps need (memory_short).
+        self.finish_waits = {}
         self.returning = False
         self.reason = "Waiting for experience"
         self.last_traffic = time.monotonic()
@@ -775,7 +783,19 @@ class Scheduler:
             return None
         needed = free_needed(config, calibration, before, history, fits)
         self.last_fit = (before, needed)  # for note_fit_wait
-        return waiting_reason(before, history, needed)
+        return waiting_reason(before, history, needed, what=LAST_STEPS if trained else None)
+
+    def memory_short(self, wait):
+        """This tick got no further than a wait for memory."""
+        self.reason = wait
+        if past_training(self.config, self.store):
+            self.finish_waits[self.config.model_key] = wait
+        hold = self.store.get("memory_hold")
+        if hold and not hold.get("over"):
+            # The stop's retry time has passed and memory was looked at again:
+            # the page says what this waits for now (status.memory_hold). The
+            # stops in a row stay counted.
+            self.store.set("memory_hold", hold | {"over": True})
 
     def note_fit_wait(self, sample, needed):
         """A pressed Deep Dream that waits for memory before training starts
@@ -1328,11 +1348,14 @@ class Scheduler:
                     )
                     if wait:
                         self.reason = wait
+                        if memory_waiting(wait):
+                            self.memory_short(wait)
                         # The wait a pressed Deep Dream is in before training
                         # (live: the page showed nothing for it).
                         if self.last_fit:
                             self.note_fit_wait(*self.last_fit)
                         return
+                self.finish_waits.pop(self.config.model_key, None)
                 if memory_waiting(self.reason):
                     self.reason = gate  # it fits now: the wait is over
                 if unloads:
@@ -1410,7 +1433,14 @@ class Scheduler:
                         self.pressure_history.data,
                         room_to_finish if trained else None,
                     )
-                    self.reason = waiting_reason(sample, self.pressure_history.data, needed)
+                    self.memory_short(
+                        waiting_reason(
+                            sample,
+                            self.pressure_history.data,
+                            needed,
+                            what=LAST_STEPS if trained else None,
+                        )
+                    )
                     self.note_fit_wait(sample, needed)
                     # The estimate was optimistic.
                     self.unloaded_in_vain(requested)
@@ -2106,6 +2136,11 @@ class ModelScheduler(Scheduler):
                 # A check between slices says how far it is; a memory wait
                 # says what it waits on (deep_step).
                 waiting = learner.get("memory_wait") or learner.get("fit_wait")
+                if not self.process and (wait := self.finish_waits.get(model)):
+                    # All its moments may be judged, and nothing runs.
+                    from .wording import flow_state
+
+                    return {"started": False, "message": f"A Deep Dream has trained and is {flow_state(wait)}"}
                 if not waiting and (checking := dream_checking(learner)):
                     return {"started": False, "message": f"A Deep Dream is {checking}"}
                 return {"started": False, "message": "A Deep Dream is already running · "
@@ -3477,7 +3512,18 @@ class ModelScheduler(Scheduler):
             if not row.get("enabled") or row.get("support") == "unsupported":
                 continue
             scoped = self.installation_store.scoped(row["id"])
-            if any(n.get("status") in {"running", "ready", "interrupted"} for n in scoped.nights()):
+            # One that has trained and only waits for memory, which this
+            # computer may not have free for days, holds nothing back: new
+            # conversations are read and their lessons reach the prompt.
+            waits = row["id"] in self.finish_waits
+            if any(
+                n.get("status") in {"running", "ready"}
+                or (
+                    n.get("status") == "interrupted"
+                    and not (waits and n.get("phase") in {"check", "fuse"})
+                )
+                for n in scoped.nights()
+            ):
                 return True
         return False
 

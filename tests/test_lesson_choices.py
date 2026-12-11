@@ -282,6 +282,31 @@ def test_a_stale_night_of_a_model_off_holds_nothing(config, store, monkeypatch):
     assert scheduler.deep_underway() is True
 
 
+@pytest.mark.parametrize("phase,holds", [("check", False), ("fuse", False), ("distill", True)])
+def test_a_trained_night_that_waits_for_memory_holds_no_reading(
+    config, store, monkeypatch, phase, holds
+):
+    """A 16 GB laptop: the room for its last steps may not be free for days.
+    New conversations were not read and no lesson reached the prompt until then."""
+    from songe.models import registry
+
+    registry.migrate(config, store)
+    registry.observe(config, store, "learner")
+    scheduler, _ = dream_scheduler(config, store, monkeypatch)
+    scheduler.process = None
+    store.set("requested_sleep", False)
+    learner = store.scoped("learner")
+    learner.night(None, status="interrupted", phase=phase, record={})
+    assert scheduler.deep_underway() is True
+    scheduler.finish_waits = {"learner": "Waiting for memory"}
+    assert scheduler.deep_underway() is holds
+    scheduler.finish_waits = {"another": "Waiting for memory"}
+    assert scheduler.deep_underway() is True
+    scheduler.finish_waits = {"learner": "Waiting for memory"}
+    learner.night(None, status="ready", phase="swap", record={})
+    assert scheduler.deep_underway() is True
+
+
 # ---- Where a lesson comes from ----
 
 def test_a_lesson_says_where_it_comes_from(config, store):
