@@ -317,6 +317,15 @@ def pending_export(config, store):
     )
 
 
+def past_training(config, store):
+    """Whether the night that goes on next has its training behind it: what is
+    left begins with the export (sizing.room_to_finish)."""
+    night = next(
+        (n for n in reversed(store.nights()) if resumable(n, store, config)), None
+    )
+    return bool(night) and night["phase"] in ("check", "fuse")
+
+
 def base_fingerprint(config):
     from pathlib import Path
 
@@ -718,16 +727,26 @@ class Scheduler:
         An owned serving process may reserve far more VRAM than its RSS:
         when the estimate fails, park it and measure before deciding."""
         from .sleep.calibration_state import smallest_pending
-        from .sleep.sizing import choose_size, free_needed, waiting_reason
+        from .sleep.sizing import (
+            choose_size,
+            free_needed,
+            room_to_finish,
+            waiting_reason,
+        )
 
         calibration = store.get("calibration") or {}
         shortest = smallest_pending(config, calibration, store)
         history = self.pressure_history.data
+        trained = past_training(config, store)
 
         def fits(size):
-            return bool(size) and (
-                shortest is None
-                or size.get("max_teacher_sequence", float("inf")) >= shortest
+            return (
+                bool(size)
+                and (
+                    shortest is None
+                    or size.get("max_teacher_sequence", float("inf")) >= shortest
+                )
+                and (not trained or room_to_finish(size))
             )
 
         owned = getattr(self.upstream, "owns_server", lambda: False)()
@@ -1234,10 +1253,11 @@ class Scheduler:
                 return
             try:
                 from .memory import TrainingPlatform
-                from .sleep.sizing import choose_size
+                from .sleep.sizing import choose_size, has_room, room_to_finish
 
                 # Keep the served model loaded when training fits at full size
-                # beside it; unloading costs the next request a reload.
+                # beside it, its export too; unloading costs the next request
+                # a reload.
                 roomy = False
                 if needs_sizing:
                     before = await asyncio.to_thread(
@@ -1247,7 +1267,9 @@ class Scheduler:
                         self.config, calibration, before, self.pressure_history.data
                     )
                     roomy = bool(
-                        fit and fit["max_sequence"] >= self.config.max_sequence
+                        fit
+                        and fit["max_sequence"] >= self.config.max_sequence
+                        and has_room(fit, "host_peak_bytes")
                     )
                 unloads = hasattr(self.upstream, "park") and not roomy
                 if self.store.get("unloads_model") != unloads:
@@ -1304,13 +1326,17 @@ class Scheduler:
                 )
 
                 self.observe_memory(sample)
-                sizing = (
-                    choose_size(
+                trained = needs_sizing and await asyncio.to_thread(
+                    past_training, self.config, self.store
+                )
+
+                def size_now():
+                    size = choose_size(
                         self.config, calibration, sample, self.pressure_history.data
                     )
-                    if needs_sizing
-                    else None
-                )
+                    return None if size and trained and not room_to_finish(size) else size
+
+                sizing = size_now() if needs_sizing else None
                 # Unified memory can be reported as occupied briefly after
                 # the serving process exits. Give the release time to show
                 # up before restoring a model that would consume it again.
@@ -1333,12 +1359,14 @@ class Scheduler:
                             return
                         sample = await asyncio.to_thread(snapshot, training_platform)
                         self.observe_memory(sample)
-                        sizing = choose_size(
-                            self.config, calibration, sample, self.pressure_history.data
-                        )
+                        sizing = size_now()
                 if needs_sizing and sizing is None:
                     needed = free_needed(
-                        self.config, calibration, sample, self.pressure_history.data
+                        self.config,
+                        calibration,
+                        sample,
+                        self.pressure_history.data,
+                        room_to_finish if trained else None,
                     )
                     self.reason = waiting_reason(sample, self.pressure_history.data, needed)
                     self.note_fit_wait(sample, needed)
@@ -1398,10 +1426,11 @@ class Scheduler:
                         await self.restore()
                         return
                 if sizing is None:
-                    host, device = 0, 0
+                    host, device, peak = 0, 0, 0
                 else:
                     self.store.set("last_slice_size", sizing)
                     host, device = sizing["host_bytes"], sizing["device_bytes"]
+                    peak = sizing.get("host_peak_bytes", host)
                 margin = self.pressure_history.margin_for(sample)
                 policy = GuardPolicy(
                     self.config.guard_min_interval,
@@ -1501,7 +1530,8 @@ class Scheduler:
                         # The history as it is at each sample (observe_memory
                         # updates it), not the margin read before the start.
                         margin_bytes=lambda s: self.pressure_history.margin_for(s),
-                        predicted_peak_bytes=host or None,
+                        predicted_peak_bytes=peak or None,
+                        reserved_bytes=host or None,
                         predicted_device_bytes=device or None,
                         prediction_error_bytes=sizing["prediction_error_bytes"]
                         if sizing

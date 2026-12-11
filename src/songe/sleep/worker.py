@@ -26,6 +26,7 @@ from ..platform import Rooted, current, power_status
 from ..platform.locking import acquire
 from ..schedule import (
     base_fingerprint,
+    past_training,
     pending_export,
     probe,
     rebuild_key,
@@ -1708,19 +1709,32 @@ def isolated(config, store, *, dry_run=False, slice_seconds=None):
                 "calibration": store.get("calibration_progress"),
             }
     if measure and config.calibration_available:
-        from .sizing import PressureHistory, choose_size, free_needed, waiting_reason
+        from .sizing import (
+            PressureHistory,
+            choose_size,
+            free_needed,
+            room_to_finish,
+            waiting_reason,
+        )
 
         sample = snapshot(platform)
         history = PressureHistory(store.get("memory_pressure_history", {}))
         observe(sample)
         sizing = choose_size(config, store.get("calibration"), sample, history.data)
-        if sizing is None:
+        trained = past_training(config, store)
+        if sizing is None or trained and not room_to_finish(sizing):
             calibration = store.get("calibration")
             return {
                 "reason": waiting_reason(
                     sample,
                     history.data,
-                    free_needed(config, calibration, sample, history.data),
+                    free_needed(
+                        config,
+                        calibration,
+                        sample,
+                        history.data,
+                        room_to_finish if trained else None,
+                    ),
                 )
             }
         store.set("last_slice_size", sizing)
@@ -1737,6 +1751,7 @@ def isolated(config, store, *, dry_run=False, slice_seconds=None):
             device_prediction_error_bytes=sizing["device_prediction_error_bytes"]
             if sizing
             else 0,
+            peak_bytes=(sizing or {}).get("host_peak_bytes"),
             on_sample=observe if measure and config.calibration_available else None,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

@@ -702,8 +702,13 @@ def guard(
     prediction_error_bytes=0,
     device_prediction_error_bytes=0,
     projection=True,
+    reserved_bytes=None,
 ):
     """Block until exit, polling RAM/VRAM; callbacks receive measured Memory.
+
+    reserved_bytes: how much of predicted_peak_bytes is kept free for the
+    child while it runs, when its last parts are admitted on their own as
+    they start (sizing.ADMITTED_LATER); None keeps all of it.
 
     projection=False: no stop on a projected allocation rate alone (measuring
     what fits: loading the weights is a burst, and live on a 24 GB Mac with 8
@@ -897,7 +902,7 @@ def guard(
                 else rss
             )
             need = (
-                max(0, predicted_peak_bytes - consumed)
+                max(0, (reserved_bytes or predicted_peak_bytes) - consumed)
                 if predicted_peak_bytes is not None
                 else None
             )
@@ -1068,9 +1073,13 @@ def guarded_run(
     prediction_error_bytes=0,
     device_prediction_error_bytes=0,
     child_bytes=None,
+    peak_bytes=None,
     **kwargs,
 ):
     """subprocess.run equivalent, with isolation, bounded cancellation and guard.
+
+    peak_bytes: the most the child takes, when its last parts are admitted on
+    their own as they start; required_bytes is what it needs until then.
 
     child_bytes: the child's own size when the caller knows it. Otherwise the
     child is assumed as large as this interpreter, which is wrong for one that
@@ -1129,7 +1138,8 @@ def guarded_run(
             "on_sample": on_sample,
             "baseline": memory,
             "margin_bytes": live_margin if pressure_data is not None else margin_bytes,
-            "predicted_peak_bytes": required_bytes or None,
+            "predicted_peak_bytes": peak_bytes or required_bytes or None,
+            "reserved_bytes": required_bytes or None,
             "predicted_device_bytes": (
                 required_bytes
                 if required_device_bytes is None

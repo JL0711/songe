@@ -260,14 +260,69 @@ def learn_peak(store, stop, free_after=(), own=None):
     return saved[key]
 
 
+# The last parts of a night. Each is admitted with what it was measured to add
+# when it starts (calibrate.admit_phase), and has a guard of its own.
+ADMITTED_LATER = ("export", "fused_evaluation")
+
+
+def until_the_export(row):
+    """A measurement with the host peak of the parts before the export.
+
+    Held to the peak of the whole night, training waited for, and was stopped
+    over, memory that only its last step needs. Live (Windows, 32 GB, 12 GB
+    card, qwen3:4b, 2026-12-10): training took 3.7 GB, the export and the
+    check after it 8.3. With 9.3 GB free and 1.9 in use, training was stopped
+    as 0.1 GB short, three times in eight minutes for four samples; then it
+    waited with 11.4 GB free for 11.6."""
+    peaks = [
+        peak.get("host_peak_bytes", 0)
+        for name, peak in (row.get("phase_peaks") or {}).items()
+        if name not in ADMITTED_LATER
+    ]
+    return row | {"host_peak_bytes": max(peaks)} if any(peaks) else row
+
+
+def whole_night(rows, host):
+    """(the most a night takes in one go, what one that has trained needs).
+
+    The second loads the model and goes on to the export: what loading was
+    measured to take, and what the part that adds most adds to it, as its own
+    admission asks (calibrate.admit_phase)."""
+    peak = max([host] + [r["host_peak_bytes"] for r in rows])
+    parts = [part for r in rows for part in (r.get("phase_peaks") or {}).items()]
+    loaded = [p.get("host_peak_bytes") for name, p in parts if name == "load"]
+    added = [p.get("extra_host_bytes") for name, p in parts if name in ADMITTED_LATER]
+    if not loaded or not added or None in loaded + added:
+        return peak, peak
+    return peak, min(peak, max(loaded) + max(added))
+
+
+def has_room(size, need):
+    """Whether what was free when this size was chosen also holds `need`."""
+    return (
+        size.get(need, 0) + size.get("margin_bytes", 0)
+        <= size.get("memory", {}).get("available", float("inf"))
+    )
+
+
+def room_to_finish(size):
+    """For a night that has trained: with less, the model would be loaded
+    only to be refused at the export, again and again."""
+    return has_room(size, "finish_host_bytes")
+
+
 def choose_size(config, calibration, sample, pressure_data):
     if sample.pressure == "critical":
         return None
     calibration = corrected(calibration)
-    rows = [
+    whole = [
         r
         for r in (calibration or {}).get("rows", [])
         if "host_peak_bytes" in r and "device_peak_bytes" in r
+    ]
+    rows = [until_the_export(r) for r in whole]
+    limits_met = [
+        until_the_export(r) for r in (calibration or {}).get("capacity_limits", [])
     ]
     # A long teacher/summary prefill is independent of the compact student
     # dimension. Interpolating its peak downward with student length is unsafe.
@@ -358,10 +413,7 @@ def choose_size(config, calibration, sample, pressure_data):
         if any(a > b for a, b in zip(minimum, maximum, strict=True)):
             return None
         models = {
-            resource: cost_model(
-                rows + (calibration or {}).get("capacity_limits", []),
-                resource + "_peak_bytes",
-            )
+            resource: cost_model(rows + limits_met, resource + "_peak_bytes")
             for resource in ("host", "device")
         }
 
@@ -391,9 +443,7 @@ def choose_size(config, calibration, sample, pressure_data):
                 ):
                     continue
                 same = [
-                    r
-                    for r in rows + (calibration or {}).get("capacity_limits", [])
-                    if dimensions(r)[:3] == candidate[:3]
+                    r for r in rows + limits_met if dimensions(r)[:3] == candidate[:3]
                 ]
                 host = max(
                     forward_floor["host"], max(r["host_peak_bytes"] for r in same)
@@ -416,6 +466,17 @@ def choose_size(config, calibration, sample, pressure_data):
                 low, high = size[i], maximum[i]
                 if i == 2:
                     high = min(high, size[1])
+                # A measured size stands on its own peak. Between two of them
+                # the envelope can ask for more than the larger one took, and
+                # a search from the middle never gets there. Live (12 GB card,
+                # 11.7 GB free, 2026-12-10): 32 tokens at once were measured
+                # at 10.7 GB, 17 were predicted at 12.4, so the Dream trained
+                # one token at a time: 99 s for four samples instead of 56.
+                for value in sorted({dimensions(r)[i] for r in rows}):
+                    trial = size.copy()
+                    trial[i] = value
+                    if low < value <= high and fits(trial):
+                        low = value
                 while low < high:
                     mid = (low + high + 1) // 2
                     trial = size.copy()
@@ -436,7 +497,7 @@ def choose_size(config, calibration, sample, pressure_data):
         or any(device > a.memory_free for a in sample.vram)
     ):
         return None
-    measured = [r for r in rows if dimensions(r)[:3] == tuple(size)[:3]]
+    measured = [r for r in whole if dimensions(r)[:3] == tuple(size)[:3]]
     # The admitted long teachers run inside this slice: the guard's prediction
     # is the larger of the student envelope and their measured peaks.
     teachers = [
@@ -450,6 +511,7 @@ def choose_size(config, calibration, sample, pressure_data):
     ]
     host = max([host] + [t["host_peak_bytes"] for t in teachers])
     device = max([device] + [t.get("device_peak_bytes") or 0 for t in teachers])
+    peak, finish = whole_night(whole, host)
     return dict(
         zip(
             ("max_sequence", "response_tokens", "token_chunk", "accumulation"),
@@ -483,6 +545,8 @@ def choose_size(config, calibration, sample, pressure_data):
             else {}
         ),
         "host_bytes": host,
+        "host_peak_bytes": peak,
+        "finish_host_bytes": finish,
         "device_bytes": device,
         "margin_bytes": margin,
         # A measured geometry's own run-to-run spread is its error; only an
@@ -490,7 +554,7 @@ def choose_size(config, calibration, sample, pressure_data):
         # Never zero: one measurement has no spread, but runs differ by a
         # few percent and a stop for that is a false alarm.
         "prediction_error_bytes": max(
-            host // 20,
+            peak // 20,
             spread(measured, "host_peak_bytes")
             if measured or not models
             else models["host"]["error_bytes"],

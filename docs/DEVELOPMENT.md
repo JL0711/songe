@@ -110,7 +110,10 @@ slice, Songe fits a nonnegative per-token cost model to the measured peaks and
 chooses the largest fitting context, response, logit chunk and accumulation count,
 in that order. Accumulation uses serial microbatches; it is not a larger resident
 batch. `last_slice_size` records the choice, predictions and live resources; the
-night retains its slice choices too. Admission records RAM, pressure, available
+night retains its slice choices too. A night waits for, and the guard keeps free,
+the RAM its training was measured to need (`host_bytes`). The export and the fused
+evaluation are admitted on their own when they start; a night that has trained
+waits for what they add to the loaded model (`finish_host_bytes`). Admission records RAM, pressure, available
 swap/compressor/PSI sensors and selected VRAM before allocating. Existing warning
 pressure is a baseline: a fitting slice can run while that warning stays unchanged.
 Critical pressure never admits work. The RAM margin is the observed boundary plus
