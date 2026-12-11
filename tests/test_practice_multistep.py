@@ -402,6 +402,7 @@ def test_a_lesson_about_where_a_file_goes_is_practised_at_that_file():
         ("更新 openapi.yaml 必须重新生成客户端代码。", write("openapi.yaml"), shell("npm run generate:client")),
         ("日志一律用 src/lib/logger.ts，不要用 console.log。", _step("read", path="src/lib/logger.ts"), write("src/server.ts")),
         ("Follow the style guide in docs/style.md.", _step("read", path="docs/style.md"), write("src/Button.tsx")),
+        ("我看 docs/style.md 的写法挺好，新组件都照它写。", _step("read", path="docs/style.md"), write("src/Button.tsx")),
         ("Keep the docs up to date with every change to src/.", cart, write("docs/cli.md")),
         # Where a file goes is said here too, but something else is asked of it.
         ("From now on nothing goes into src/ without a test.", cart, write("tests/test_cart.py")),

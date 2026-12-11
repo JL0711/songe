@@ -171,7 +171,7 @@ COMMITTING = re.compile(
 # for logging"), and the writer was asked to end at the lesson's step.
 LOOKED_UP = re.compile(
     r"(?<![\w./-])(?:read|look(?:-?up|ed|ing)?s?)(?![\w/]|[.-]\w| like\b)"
-    r"|(?<!只)[读讀]|看|搜(?!索)|(?<![检檢审審])查(?![询詢])",
+    r"|(?<!只)[读讀]|(?<!我)看|搜(?!索)|(?<![检檢审審])查(?![询詢])",
     re.I,
 )
 DUE_LATER = re.compile(
