@@ -186,7 +186,7 @@ def needs_growth(config, store):
         if len(_GROWTH) > 64:  # one entry per model and store version
             _GROWTH.clear()
         _GROWTH[key] = _needs_growth(config, store)
-    return _GROWTH[key] or memory_freed(store)
+    return _GROWTH[key] or memory_freed(store, config)
 
 
 def held_key(probe):
@@ -195,7 +195,7 @@ def held_key(probe):
     )
 
 
-def memory_freed(store):
+def memory_freed(store, config=None):
     """A size held for lack of free memory is retried once that much is free."""
     saved = store.get("calibration") or {}
     if (saved.get("progress") or {}).get("completion_reason") != "held":
@@ -204,11 +204,14 @@ def memory_freed(store):
     # A held size records where its probe was stopped, on the way up: the
     # real need is higher. Retry each at most twice, and only with room to
     # spare; otherwise measuring would loop and training would never start.
+    # Where no size measured can train, nothing starts without this one: then
+    # it is tried whenever what it took is free, as _measure tries it.
+    waiting = config is not None and not can_train(config, saved)
     needed = min(
         (
-            int(h["needed_bytes"] * 1.25)
+            int(h["needed_bytes"] * (1 if waiting else 1.25))
             for h in saved.get("held", [])
-            if tries.get(held_key(h), 0) < 3
+            if waiting or tries.get(held_key(h), 0) < 3
         ),
         default=None,
     )

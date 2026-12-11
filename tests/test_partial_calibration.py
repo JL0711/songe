@@ -1055,6 +1055,34 @@ def test_a_held_size_is_retried_at_most_twice(store, monkeypatch):
     assert not calibration_state.memory_freed(store)
 
 
+def test_a_held_size_is_tried_again_for_what_it_took_while_nothing_else_can_train(config, store, monkeypatch):
+    """Another program held the memory while a new model was measured: no
+    size with a whole answer in it fitted, and measuring was done. It opened
+    again only at 1.25 times what the held size took, 16.3 GB of 24, and not
+    at all after three stops: with 16 GB free the model never trained."""
+    from songe.platform import Memory
+    from songe.sleep import calibration_state
+
+    window = config.response_tokens
+    probe = {"sequence": window, "response_tokens": window - 8, "token_chunk": 1, "kind": "sequence"}
+    tiny = {"sequence": 15, "response_tokens": 1, "token_chunk": 1, "accumulation": 4}
+    saved = {"rows": [tiny], "held": [probe | {"needed_bytes": 10 * 10**9}],
+             "held_retries": {calibration_state.held_key(probe): 3},
+             "progress": {"completion_reason": "held", "complete": True, "policy": calibration_state.policy_key(config)}}
+    free = {"gb": 0}
+    monkeypatch.setattr("songe.platform.current", lambda: SimpleNamespace(
+        memory=lambda: Memory(24 * 10**9, int(free["gb"] * 10**9), "normal")))
+    monkeypatch.setattr(calibration_state, "_needs_growth", lambda config, store: False)
+    store.set("calibration", saved)
+    for free["gb"], tried in ((9, False), (10, False), (13, True), (16, True)):
+        assert calibration_state.needs_growth(config, store) is tried, free["gb"]
+    # A size that trains was measured: the longer one waits for room to spare, and for three tries.
+    able = tiny | {"sequence": 2 * window + 100, "response_tokens": window}
+    for tries, free["gb"], tried in ((0, 13, False), (0, 16, True), (3, 16, False)):
+        store.set("calibration", saved | {"rows": [tiny, able], "held_retries": {calibration_state.held_key(probe): tries}})
+        assert calibration_state.needs_growth(config, store) is tried, (tries, free["gb"])
+
+
 def test_a_one_off_critical_boundary_expires_while_a_held_size_waits(
     store, monkeypatch
 ):

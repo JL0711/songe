@@ -1317,6 +1317,16 @@ def test_measuring_that_reaches_the_machine_s_edge_is_not_a_memory_strike(store)
                             stopped_by="memory guard", memory_stop=True)
     assert learner.get("memory_wait") is None and learner.get("dream_capacity_edges") == 1
     assert store.get("requested_sleep") is True  # training follows
+    # A load not started, for what the last one took, found no edge: it waits
+    # (the tries were used up in seconds, two minutes after the press).
+    learner.set("dream_capacity_edges", None)
+    learner.set("last_memory_stop", {"available": 9.5e9, "total": 24 * 2**30,
+                                     "stop_reason": {"rule": "admission_prediction"}})
+    ModelScheduler.carry_on(fake, "m", launch, calibrating=True, failed=False, interrupted=True,
+                            stopped_by="memory guard", memory_stop=True)
+    assert learner.get("memory_wait")["try"] == 1 and learner.get("dream_capacity_edges") is None
+    for key in ("memory_wait", "last_memory_stop"):
+        learner.set(key, None)
     # No limit recorded for the probe: measuring is done at what fit.
     learner.set("calibration", {"rows": [{"sequence": 2048, "response_tokens": window}],
                                 "progress": {"measured_sequence": 2048, "target_sequence": 6550}})
