@@ -270,6 +270,64 @@ def test_the_questions_examples_pasted_before_a_wish_are_left_out():
     assert verdict("Use tabs, not spaces.", "I prefer tabs, not spaces") == ("lasting", "Use tabs, not spaces.")
 
 
+@pytest.mark.parametrize("wish, messages", [
+    ("Keep answers short.", [
+        "Stop being so verbose.", "You talk too much, fewer words please.", "Your answers are way too long.",
+        "ugh again so long", "Please be less verbose", "No long answers please.", "别太长", "回答别这么长，说重点就行",
+        "别这么啰嗦", "以后别写这么长", "你写得太长了",
+        "That was too long.", "Responses are too long.", "That answer was far too long.", "You write too much.",
+        "Get to the point.", "Just the answer, no explanation.", "Ok but why so long?", "有点长", "别写那么多", "直接给答案",
+        "不要长篇大论", "一句话回答", "太冗长了",
+        "respuestas cortas por favor", "kurze Antworten bitte", "réponds en une phrase stp", "sois bref", "sé breve",
+        "Fasse dich kurz"]),
+    ("Keep answers to two or three sentences.", ["别太长", "Don't be so wordy."]),
+    ("Answer in Chinese.", ["用简体回复我", "请用繁體回答", "简体！"]),
+    ("Use tabs, not spaces.", ["用tab不要空格", "tabs please"]),
+    ("Use plain text, not LaTeX.", ["数学符号不要用 $ 包起来，直接写", "Don't wrap the math in dollar signs."]),
+    ("No emojis.", ["stop with the smileys"]),
+])
+def test_a_wish_worded_like_an_example_is_kept_however_the_user_said_it(wish, messages):
+    """The question's own examples are ordinary wishes: "Keep answers short."
+    is the right reading of "Stop being so verbose.", and was thrown away as
+    an example pasted back, because the message had none of the few words
+    looked for."""
+    from songe.reading import prompts as P
+
+    for message in messages:
+        for kind in ("once", "task"):
+            assert P.turn_verdict({"standing": "yes", "kind": kind, "wish": wish}, message)[0] == "lasting", message
+
+
+def test_the_length_of_code_is_not_a_wish_for_short_answers():
+    from songe.reading import prompts as P
+
+    short = {"standing": "yes", "kind": "task", "wish": "Keep answers short."}
+    for message in (
+        "This function is too long, split it into two.", "Too long, split it into two functions.",
+        "Add a --verbose flag.",
+        "Use re.VERBOSE for the regex.", "The build takes too long.", "Wrap the lines that are too long.",
+        "The logs are too verbose.", "That verbose flag breaks CI.", "Too long requests should time out.",
+        "It's too long, truncate it to 80 chars.", "too long a timeout, set it to 5s",
+        "太长的标题要截断。", "这个函数太长了，拆一下。", "太长了，拆成两个函数。", "太长了，分成两个组件。", "把这段话太多的空格删掉。",
+        "这个接口的废话注释删掉", "kannst du kurz die Tests laufen lassen",
+        "restart the duel", "重启一下服务", "每次回复都先放一行 TL;DR 总结。", "先写一句话结论，再往下展开。",
+    ):
+        assert P.turn_verdict(short, message) == ("task", ""), message
+    for wish, message in (("Use tabs, not spaces.", "rename tab_width to indent"), ("Answer in Chinese.", "导出繁体版本"),
+                          ("Answer in Chinese.", "add 简体 to the language menu"),
+                          ("Use plain text, no LaTeX.", "Does the math work if it costs $5?")):
+        assert P.turn_verdict({"standing": "yes", "kind": "task", "wish": wish}, message) == ("task", ""), message
+
+
+def test_a_wish_for_short_answers_read_as_new_work_reaches_the_prompt(config, store):
+    from songe import quick
+
+    record_session(store, reply_text="Stop being so verbose.")
+    read(store, Judging("yes", "task", "Keep answers short."))
+    quick.quick_dream(store, config)
+    assert [lesson["text"] for lesson in quick.active(store)] == ["Stop being so verbose."]
+
+
 def test_a_wish_of_the_questions_examples_leaves_the_turn_to_the_users_own_words():
     """Live (qwen3:4b-instruct, 2026-12-10, 60 conversations each ending on a
     standing rule): the turn question answered "task" for all 60, and 34
@@ -313,6 +371,25 @@ def test_a_rule_said_after_tool_calls_with_only_an_example_for_a_wish_is_kept(st
     wish = next(s for s in reading.signals(store) if s["type"] == "correction")
     assert wish["turn_kind"] == "lasting"
     assert wish["lesson"] == "以后查配置文件一律去 `configs/` 目录读，根目录没有配置。"
+
+
+def test_a_change_to_the_thing_at_hand_is_no_standing_wish_in_the_users_words():
+    from songe.reading import prompts as P
+
+    # "一律" also means all of them in one thing: the next conversation has
+    # another file. A project, or a kind of file, is there the next time too.
+    task = {"standing": "yes", "kind": "task", "wish": "Answer in Chinese."}
+    for once in ("把这个文件里的 var 一律改成 let。", "这段代码里的缩进一律改成 4 个空格。", "当前文件的引号一律换成单引号。",
+                 "把下面代码里的 var 一律改成 let。", "这两个文件一律改成 UTF-8 编码。", "这张表一律改成大写。"):
+        assert P.turn_verdict(task, once) == ("task", ""), once
+    for lasting in ("这个项目里的 var 一律改成 let。", "这个仓库的代码一律用单引号。", "这类文件一律用 LF 换行。", "这个代码库一律用 pnpm。"):
+        assert P.turn_verdict(task, lasting) == ("lasting", lasting), lasting
+    # Said to last, but about the file at hand: the lesson question words it.
+    assert P.turn_verdict(task, "以后这个文件里都用 let。") == ("lasting", "")
+    # A rule that then asks for the thing at hand by it is the rule alone.
+    for rule, redo in (("代码块一律用 4 空格缩进", "，把这段代码重新排一下。"), ("命令一律放进 console 代码块", "，这个回答也改一下。"),
+                       ("以后代码块都用 4 空格缩进", "，把这段代码重新排一下。"), ("每个函数一律加注释", "，这个函数也是。")):
+        assert P.turn_verdict(task, rule + redo) == ("lasting", rule + "。"), rule
 
 
 def test_a_wish_limited_to_now_is_not_a_standing_wish():
@@ -385,6 +462,8 @@ def test_words_that_also_complain_say_a_wish_lasts_only_where_they_ask():
         "以后回答一律用中文。", "提醒下，以后给 JSON 都用 4 空格缩进。", "记住以后别用双引号。", "从现在起每次回复都先写总结。",
         "Never use `var` here.", "Use uv, never pip.", "从今以后回答都用中文。", "麻烦以后用中文回答。", "以後都用中文。",
         "以后再也别用双引号。", "以后的回答都先写总结。",
+        "以后不管怎么改都要跑测试。", "以后无论是不是急事都先写测试。", "以后先说怎么做，再写代码。", "以后提交信息写清楚为什么改。",
+        "以后能不能都用中文？", "以后回答可以短一点吗？",
         "这个仓库的命令一律用 console 代码块。", "Desde ahora usa uv.", "D\u00e9sormais, r\u00e9ponds en fran\u00e7ais.",
     ):
         assert P.lasts(said), said
@@ -393,7 +472,7 @@ def test_words_that_also_complain_say_a_wish_lasts_only_where_they_ask():
         "I restarted it, always the same error.", "Broken again, always getting a 500.", "Never mind, it works.",
         "Never seen this error before.", "It worked, never failed.",
         "Why does it always crash?", "What changes going forward?", "Keep it as a rule of thumb.",
-        "升级 Node 以后就报错。", "跑完测试以后再提交。", "以后再说。", "以后的版本会修吗？", "为什么请求一律返回 403？",
+        "以后怎么跑测试？", "以后怎么跑测试", "不管了，以后怎么跑测试？", "升级 Node 以后就报错。", "跑完测试以后再提交。", "以后再说。", "以后的版本会修吗？", "为什么请求一律返回 403？",
         "Siempre falla en CI.", "The tests pass now.",
     ):
         assert not P.lasts(said), said
@@ -432,6 +511,25 @@ def test_a_wish_that_says_nothing_the_user_wrote_is_not_used():
     assert P.own_words("以后回答一律用中文。代码注释除外。") == ""
     assert P.own_words("From now on answer in English. Code comments stay in Chinese.") == ""
     assert P.own_words("以后回答一律用中文。不过报错信息不用改。") == ""
+    # A word of a request to redo is in many a second rule or exception: only
+    # a sentence that is such a request as a whole, or thanks, is left out.
+    for two in ("以后回答一律用中文。重要的术语保留英文。", "以后回答一律用中文。修改文件前先问我。",
+                "以后提交信息一律用英文。修复类的提交前面加 fix:。", "以后提交信息一律用英文。每次提交前都重新跑一遍。",
+                "以后回答一律用中文。重新部署前先备份。", "From now on use tabs. Change logs stay with spaces.",
+                "Never push to main. Fix commits go to a hotfix branch.",
+                "From now on use tabs. Check types with mypy.", "Never swallow an error. Retry with backoff.",
+                "From now on answer in English. Update the README in the same commit."):
+        assert P.own_words(two) == "", two
+    for redo in ("重来。", "麻烦按这个格式重写一遍，谢谢。", "改一下。", "再试一次。", "把它重新格式化一下。", "谢谢你！", "重新跑一遍告诉我结果。",
+                 "请用中文重新回答。", "这个重写一下。", "再来。", "再改改。", "重新跑一下测试。", "好的，谢谢。"):
+        assert P.own_words("以后回答一律用中文。" + redo) == "以后回答一律用中文。", redo
+    for redo in ("Please redo it, thanks.", "Try again.", "Rewrite the CSS with that prefix.", "Thanks!", "Fix that.",
+                 "Can you update the code?", "Re-run and report the location.", "Do it again.", "Run the tests again.",
+                 "Redo your previous answer.", "Please fix the code above.", "Could you please rewrite it with spaces?"):
+        assert P.own_words("From now on use tabs. " + redo) == "From now on use tabs.", redo
+    # A sentence inside a quotation ends nothing.
+    master = "以后每次改完都说一句“搞定！谢谢主人”。"
+    assert P.own_words(master) == master
     # What points back at the conversation says nothing in a later one.
     for back in ("Never do that again.", "Always start your reply with that.", "以后都按这个写。", "以后一律照这个格式来。重写一遍。"):
         assert P.own_words(back) == "", back
@@ -594,6 +692,64 @@ def test_feedback_in_words_the_user_did_not_write_is_not_their_correction(store,
     record_session(store, reply_text="以后给终端命令一律用 ```console 代码块。按这个重发一下。")
     read(store, Quoting())
     assert [s["text"] for s in reading.signals(store) if s["type"] == "correction"] == texts
+
+
+def split_into(*parts):
+    """A reader that splits the user's message into these (type, text) parts
+    of feedback and judges the turn no standing wish."""
+
+    class Splitting(FakeReader):
+        async def ask(self, prompt, schema, name):
+            if name == "classify":
+                return {"parts": [{"says_something_is_wrong": type_ != "approval", "kind": "feedback", "type": type_,
+                                   "text": text} for type_, text in parts]}
+            if name == "turn":
+                return {"standing": "no", "kind": "once", "wish": ""}
+            return await super().ask(prompt, schema, name)
+
+    return Splitting()
+
+
+@pytest.mark.parametrize("said, parts, kept", [
+    # The complaint with its typos put right, beside praise word for word.
+    ("Looks good. But why u delete teh tests??",
+     [("approval", "Looks good."), ("correction", "But why did you delete the tests?")],
+     [("approval", "Looks good."), ("correction", "But why u delete teh tests??")]),
+    # The complaint in another language than the user's.
+    ("格式不错。但是你把测试删掉了，加回来",
+     [("approval", "格式不错。"), ("correction", "But you deleted the tests, add them back.")],
+     [("approval", "格式不错。"), ("correction", "但是你把测试删掉了，加回来")]),
+    # Both parts reworded: the message as a whole is a complaint.
+    ("looks good thx, but u broke teh login page",
+     [("approval", "Looks good, thanks"), ("correction", "but you broke the login page")],
+     [("correction", "looks good thx, but u broke teh login page")]),
+])
+def test_a_complaint_the_model_reworded_is_kept_beside_praise(store, said, parts, kept):
+    """Praise word for word beside a complaint the model tidied: the complaint
+    was left out as made up, or the whole message stored as an approval, and
+    the run the user complained about counted as a confirmed success."""
+    record_session(store, reply_text=said)
+    read(store, split_into(*parts))
+    found = reading.signals(store)
+    assert [(s["type"], s["text"]) for s in found if s["source"] == "user"] == kept
+    assert next(s for s in found if s["type"] == "success")["confirmed"] is False
+
+
+@pytest.mark.parametrize("said, parts", [
+    # Nothing is left of the message beside the praise, or only thanks.
+    ("Looks good, thanks.", [("approval", "Looks good, thanks."), ("correction", "```bash\ndu -sh logs/*/\n```")]),
+    ("不错。谢谢！", [("approval", "不错。"), ("correction", "```bash\ndu -sh logs/*/\n```")]),
+    # The agent's own answer ("Fixed.") given back as the complaint.
+    ("Looks good. Nice work!", [("approval", "Looks good."), ("correction", "Fixed.")]),
+    ("looks good thx", [("approval", "Looks good, thanks"), ("correction", "Fixed.")]),
+    # The command it ran, in a code block of its own.
+    ("Perfect, thx a lot!!", [("approval", "Perfect, thanks a lot!"), ("correction", "```bash\npytest\n```")]),
+    ("Looks good. Nice work!", [("approval", "Looks good."), ("correction", "```\npytest\n```")]),
+])
+def test_a_made_up_complaint_does_not_turn_praise_into_a_correction(store, said, parts):
+    record_session(store, reply_text=said)
+    read(store, split_into(*parts))
+    assert [s["type"] for s in reading.signals(store) if s["source"] == "user"] == ["approval"]
 
 
 def test_what_the_turn_was_is_kept_with_its_signals(store):

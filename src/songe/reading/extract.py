@@ -40,6 +40,13 @@ def in_json(text):
     return str(text).replace('"', "'")
 
 
+def complains(part):
+    """Whether a part of a user's message is feedback that something is wrong."""
+    return part.get("kind") == "feedback" and (
+        part.get("type") in ("correction", "retry") or bool(part.get("says_something_is_wrong"))
+    )
+
+
 def tools_of(rows):
     """The agent's tool descriptions, as sent with its requests."""
     for _, request, _, _ in rows:
@@ -315,6 +322,28 @@ class Session:
             signal["error"] = lesson["error"]
         self.signals.append(signal)
 
+    def complaint(self, parts, lo_item, hi_item):
+        """The first of parts (feedback in words the user did not write) that
+        says something is wrong, or None. One that repeats what the agent said
+        or ran between the two items is the agent's, not the user's reworded,
+        also in a code block of its own."""
+        from ..quick import normal
+
+        said = []
+        for it in self.items[lo_item:hi_item]:
+            if it["kind"] == "action":
+                said.append(it.get("text") or "")
+                for call in it.get("tool_calls") or []:
+                    given = call.get("arguments") or ""
+                    try:
+                        given = json.loads(given) if isinstance(given, str) else given
+                    except ValueError:
+                        pass
+                    said += map(str, given.values()) if isinstance(given, dict) else [str(given)]
+        agent = normal("\n".join(said))
+        unfenced = lambda text: normal(re.sub(r"```\w*", " ", str(text)))  # noqa: E731
+        return next((p for p in parts if complains(p) and unfenced(p["text"]) not in agent), None)
+
     async def run_all(self, rules):
         items = self.items
         for e in events(items, rules):
@@ -361,8 +390,20 @@ class Session:
                         mine, words = set(_tokens(e["text"])), lambda p: set(_tokens(p["text"]))
                         made_up = [p for p in unheard if len(words(p) & mine) < 0.8 * len(words(p))]
                         parts = [p for p in parts if p not in made_up]
+                        # Praise beside it is not the complaint ("Looks good.
+                        # But why u delete teh tests??", the second part given
+                        # back in good English): what the message says besides
+                        # the parts kept is the user's own wording of it.
+                        lost = self.complaint(made_up, turn, e["item"])
+                        rest = e["text"]
+                        for p in parts:
+                            rest = rest.replace(str(p.get("text") or ""), " ", 1)
+                        rest = " ".join(rest.split()).lstrip(" ,.;:!，。；：！、")
+                        if lost and not any(map(complains, parts)) and _tokens(rest) and not P.THANKS.search(rest):
+                            parts = parts + [lost | {"text": rest}]
                     else:
-                        parts = heard + [unheard[0] | {"text": e["text"]}]
+                        stands = self.complaint(unheard, turn, e["item"]) or unheard[0]
+                        parts = heard + [stands | {"text": e["text"]}]
                 # What the turn is, judged on its own: a standing wish about
                 # how this user wants things, a change wanted once, new work,
                 # or a reaction. A standing wish the split above did not read

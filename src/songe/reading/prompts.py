@@ -354,17 +354,57 @@ TURN_EXAMPLE_NAMES = ("chinese", "polars", "pandas", "jquery", "linux")
 # "Answer in Chinese.". Such a sentence stays only when the message says it,
 # in one of these words (a message not in Latin letters asks for Chinese
 # without the word "Chinese").
-_CHINESE = r"chinese|中文|汉语|漢語|华语|華語|普通话|普通話|国语|國語|中国语|中國語|中国語|중국어|китайск"
-_PLAIN = r"latex|plain text|纯文本|純文本|プレーンテキスト|일반 텍스트|公式"
+_CHINESE = (
+    r"chinese|中文|汉语|漢語|华语|華語|普通话|普通話|国语|國語|中国语|中國語|中国語|중국어|китайск"
+    r"|(?:^|[用说說回答写寫讲講要请請])\W*[简簡繁][体體]|[简簡繁][体體](?:字|回|答)"
+)
+_PLAIN = (
+    r"latex|plain text|纯文本|純文本|プレーンテキスト|일반 텍스트|公式|数学符号|數學符號"
+    r"|\b(?:math|formulas?|equations?)\b[^.!?]{0,40}(?:\$(?!\d)|\bdollar signs?\b)"
+)
+# The ways people ask for short answers without the word "short" ("Stop being
+# so verbose.", "别太长"). A length is also said of code ("this function is too
+# long", "add verbose logging"), so "too long" and "verbose" count only of the
+# answers, of the one who writes them, or where a clause opens on them, and
+# not when what follows names code ("too long, split it into two functions").
+_NO_CODE = (
+    r"(?!.*(?:\b(?:functions?|methods?|class(?:es)?|lines?|files?|modules?|names?|quer(?:y|ies)|logs?|logging"
+    r"|truncate|chars?|characters?|timeouts?|split)\b"
+    r"|函[数數]|方法|文件|代[码碼]|[类類]|[变變]量|日志|一行|[换換拆]|分成|截[断斷]|[组組]件|注[释釋]))"
+)
+_LONG = (
+    r"(?:too|so|that|less|overly|a bit)\s+(?:long\b(?!\s+(?:as|an?|\w+s)\b)"
+    rf"|verbose\b(?!\s+(?:flag|mode|output|option))){_NO_CODE}"
+)
+_SHORT = (
+    r"short|brief|concise|terse|简短|簡短|简洁|簡潔|精简|精簡|短|짧|간단|кратк"
+    r"|\b(?:wordy|wordier|long-?winded|rambl\w+|succinct\w*|(?:fewer|less|too many) words|to the point"
+    r"|(?:talk|writ|say)\w* too much|just the answers?|(?:no|without(?: any| the)?) explanations?)\b"
+    r"|\blong (?:answers?|repl(?:y|ies)|explanations?)\b"
+    rf"|(?:^|[.,;:!?]\s*)(?:(?:please|pls|ok|okay|ugh|and|but|why|again|still|way|far|much|stop|don['’]?t|not|be|being"
+    rf"|it['’]?s|that['’]?s|is|was|were|this|that|your|responses?|messages?|are)[\s,]+)*{_LONG}"
+    r"|\b(?:answers?|repl(?:y|ies)|explanations?|your (?:responses?|messages?)|you|you['’]re)\s+"
+    rf"(?:(?:is|are|was|were|being|be|always|still|way|far|much)\s+)*{_LONG}"
+    rf"|(?:[啰囉罗羅]嗦|废话|廢話|冗[长長]|[话話]太多(?!的)){_NO_CODE}|[说說讲講]重[点點]|[长長]篇大[论論]|一句[话話](?:回[答复復]|就|即可)"
+    r"|直接[给給](?:我|出)?答案|[说說写寫讲講](?:[这這那][么麼]|太)多"
+    r"|(?:^|[，。！？；,.!?;]\s*|回[答复複復]|答案|解[释釋])(?:[请請你又]|以[后後]|能不能)*(?:[别別]|不要|不用)?(?:[说說写寫答][得的]?)?"
+    rf"(?:太|[这這那][么麼]|有[点點])[长長](?!的){_NO_CODE}"
+    r"|\b(?:respuestas?|respostas?|r[ée]ponses?|antwort(?:en)?)\s+(?:\w+\s+)?"
+    r"(?:cort|curt|court|br[eè]v|kurz|knapp|k[üu]rzer)"
+    r"|\b(?:kurze|k[üu]rzere|knappe|courtes?)\s+(?:antwort|r[ée]ponse)|\bfasse? dich kurz\b|\bplus court\b"
+    r"|\b(?:s[eé]|sois|soyez|seja|sea)\s+(?:m[aá]s\s+|plus\s+)?(?:bref|br[eè]ve)\b"
+    r"|\bm[aá]s cort[oa]s?\b|\bconcis[oae]?s?\b|\b(?:en|dans) une (?:seule )?phrase\b"
+)
 TURN_EXAMPLES = {
     "answer in chinese": _CHINESE,
     "reply in chinese": _CHINESE,
-    "keep answers short": r"short|brief|concise|terse|简短|簡短|简洁|簡潔|精简|精簡|短|짧|간단|кратк",
-    "keep answers to two or three sentences": r"sentence|两三句|兩三句|三句|两句|兩句|二、三文|두세|문장|предложени",
-    "no emojis": r"emoji|表情|絵文字|이모지|эмодзи",
+    "keep answers short": _SHORT,
+    "keep answers to two or three sentences": rf"sentence|两三句|兩三句|三句|两句|兩句|二、三文|두세|문장|предложени|{_SHORT}",
+    "no emojis": r"emoji|emoticon|smiley|表情|絵文字|이모지|эмодзи",
     "plain text no latex": _PLAIN,
     "plain text not latex": _PLAIN,
-    "tabs not spaces": r"\btabs?\b|制表|缩进|縮進|タブ|탭|табуляц",
+    # Not \b: Chinese next to it is a letter too ("用tab不要空格").
+    "tabs not spaces": r"(?<![A-Za-z0-9_])tabs?(?![A-Za-z0-9_])|制表|缩进|縮進|タブ|탭|табуляц",
     "no jquery": r"jquery",
     "polars not pandas": r"polars|pandas",
     "i use linux": r"linux",
@@ -404,15 +444,50 @@ def without_examples(wish, message):
     return wish if len(kept) == len(parts) else " ".join(kept)
 
 
+# One thing at hand, in Chinese ("把这个文件里的 var 一律改成 let。"): in the next
+# conversation it is another one. A project is none ("这个项目", "这个仓库"), nor
+# is a kind of thing ("这类文件").
+_AT_HAND = (
+    r"(?:[这這]|[这這那][一几幾两兩三]?[个個段份条條张張篇封些]|当前|當前|下面的?|[本该該此])"
+    r"(?:文件(?![夹夾])|函[数數]|方法|[脚腳]本|代[码碼](?![库庫仓倉])|[页頁]面|表格|段落|回答|答案|文[档檔字]|[邮郵]件"
+    r"|模[块塊]|[组組]件(?![库庫]))"
+    r"|[这這那][个個][类類](?![型别別])|[这這那][张張]表"
+)
+AT_HAND = re.compile(_AT_HAND)
 # The same in Chinese as rules.DEICTIC: words that mean nothing without the
 # conversation ("以后都按这个写。").
-POINTS_BACK = re.compile(r"[按照像][这這]|[这這][样樣种種么麼]|那[样樣种種]|上面|[刚剛]才")
+POINTS_BACK = re.compile(rf"[按照像][这這]|[这這][样樣种種么麼]|那[样樣种種]|上面|[刚剛]才|{_AT_HAND}")
+# Thanks, and nothing else.
+_THANKS = (
+    r"(?:多|非常|太)?(?:感?[谢謝]{1,2}|感激)(?:[你您啦了]|大家){0,2}"
+    r"|(?:many )?(?:thanks|thank you|thx|ty)(?: (?:a lot|so much|again))?"
+)
+THANKS = re.compile(rf"^\W*(?:{_THANKS})\W*$", re.I)
 # A request for this answer again, or thanks, said after a wish ("重写一遍。",
-# "Please redo it."), that makes no exception to it ("代码注释除外。").
+# "Please redo it."). The whole sentence has to be one: a word of it alone is
+# in many a second rule too ("重要的术语保留英文。", "Change logs stay with
+# spaces."), and one that says when or makes an exception is a rule of its own.
 AGAIN = re.compile(
-    r"^(?!.*(?:除|但|不过|不過|例外|\b(?:except|unless|but|only)\b)).*"
-    r"(?:重|再|改|修|更新|[谢謝]"
-    r"|\b(?:redo|retry|re-?(?:run|write|send|format|generate|check)|again|update|fix|change|correct|check|try|thanks|thank you)\b)",
+    r"^(?!.*(?:除|但|不过|不過|例外|每|\b(?:except|unless|but|only|always|never|every|each|when(?:ever)?|before|after)\b))\W*(?:"
+    # "麻烦按这个格式重来", "请用中文重新回答", "刚才那个再写一遍", "重新查一下告诉我结果".
+    r"(?:[请請你您那就先再]|麻[烦煩]|[帮幫]我|[现現]在|全部)*(?:[按照用][^，。]{1,8}?)?"
+    r"(?:(?:[刚剛]才)?[这這那][个個]|把[^，。]{1,10}?)?[请請再都]?"
+    r"(?:重新?(?:[写寫做来來发發答试試跑查改排弄]|[执執]行|格式化|[检檢]查|[确確][认認]|生成|回答|整理|[输輸]出)(?:一?[遍次下版])?"
+    r"|再[来來写寫做发發答试試跑查改]{1,2}(?:一?[遍次下版])?|(?:修?改|修正?|更新|[检檢]查)(?:一?下|好|[过過][来來]))"
+    r"(?:上面的|[刚剛]才的|上一?[个個])?(?:回答|[问問][题題]|[测測][试試])?"
+    r"(?:[，,]?(?:[并並然后後再]*(?:告[诉訴]我|[汇匯][报報]|回答|回[复復]|[发發][给給]?我|[给給]我))(?:[结結]果|一下)?)?[吧了]?"
+    r"|(?:(?:please|pls|now|then|so|ok(?:ay)?|and|(?:can|could|would) you)[\s,]+)*"
+    r"(?:(?:redo|retry|re-?(?:run|write|send|format|generate|check|do)|try)\b"
+    r"(?:\s+(?:it|this(?: one)?|that(?: one)?|(?:the|your|this|that|my)(?:\s+(?:last|previous))?\s+\w+)(?:\s+with\s+\w+)?)?"
+    r"(?:\s+(?:(?:with|in|using|like)\s+(?:that|this|the)(?:\s+\w+)?|with\s+\w+(?=\s+and\b)))?"
+    r"|(?:do|run|say|write|answer)\s+(?:it|that|this|the\s+\w+)(?=\s+again\b)"
+    r"|(?:update|fix|change|correct|check)\s+(?:it|this(?: one)?|that(?: one)?|them"
+    r"|(?:the|your|this|that|my)(?:\s+(?:last|previous))?\s+(?:answer|reply|response|code|function|class|script|snippet"
+    r"|example|command|query|definition|output|text|review|file|one)(?:\s+above)?))"
+    r"(?:\s+(?:again|now|accordingly|properly|please|for me|like that))*"
+    r"(?:\s+and\s+(?:reply|report|answer|tell me|show me|summari[sz]e)(?:\s+(?:again|it|(?:the|your)\s+\w+))?)?"
+    r"|(?:once )?again(?:,? please)?)?"
+    rf"[\s，,。.!！?？~]*(?:(?:好的?|ok(?:ay)?)[\s，,]*)?(?:{_THANKS})?\W*$",
     re.I,
 )
 # A lead-in that only points back at the conversation: a note is read without it.
@@ -434,7 +509,8 @@ def own_words(message):
 
     Of several sentences, the first is the wish when it alone says the wish
     lasts (lasts) and the others only ask for this answer again (AGAIN): "以后
-    回答一律第一行先写 TL;DR 总结。麻烦按这个格式重来。". A sentence in Chinese or
+    回答一律第一行先写 TL;DR 总结。麻烦按这个格式重来。". So is the first part of one
+    sentence that goes on about the thing at hand. A sentence in Chinese or
     Japanese has no spaces between its words: it is more than one word when
     it has more than a few characters."""
     from .rules import CJK, DEICTIC, SENTENCES
@@ -443,6 +519,10 @@ def own_words(message):
     if lasts(sentences[0]) and all(AGAIN.search(s) and not lasts(s) for s in sentences[1:]):
         sentences = sentences[:1]
     own = sentences[0] if len(sentences) == 1 else ""
+    clauses = re.split(r"(?<=[，；])", own)
+    while len(clauses) > 1 and AT_HAND.search(clauses[-1]) and lasts("".join(clauses[:-1])):
+        clauses.pop()  # "代码块一律用 4 空格缩进，把这段代码重新排一下。"
+        own = "".join(clauses).rstrip("，；") + "。"
     if len(own) > 90 or DEICTIC.search(own) or POINTS_BACK.search(own):
         return ""
     rest = BACK.sub("", own)
@@ -489,10 +569,13 @@ LASTS = re.compile(
     re.I,
 )
 # A question about something, which says nothing of a wish ("What changes
-# going forward?", "为什么请求一律返回 403？").
+# going forward?", "为什么请求一律返回 403？", "以后怎么跑测试"). A question word
+# inside a sentence asks nothing ("以后先说怎么做，再写代码。", "以后不管怎么改都要跑
+# 测试。").
+_ASKS = r"(?:[为為]什[么麼]|怎[么麼样樣]|如何|是不是|[会會]不[会會])"
 ABOUT = re.compile(
     r"^(?:so |and |but )?(?:why|what|how|when|where|who|which|does|did|is|are|was|were|has)\b[^?]*\?$"
-    r"|为什么|怎么|是不是|会不会",
+    rf"|^\W*{_ASKS}|{_ASKS}.*[？?]\W*$|[以今][后後][还還都再又要该該]?{_ASKS}|(?:[为為]什[么麼]|怎[么麼](?:[办辦]|回事))\W*$",
     re.I,
 )
 
@@ -500,8 +583,14 @@ ABOUT = re.compile(
 def lasts(sentence):
     """Whether a sentence of the user's says that what it asks for lasts
     (LASTS): the words by which own_words and turn_verdict take it for a
-    standing wish on its own, without the model."""
-    return LASTS.search(sentence) is not None and ABOUT.search(sentence) is None
+    standing wish on its own, without the model. "一律" alone also means all of
+    them in the thing at hand ("把这个文件里的 var 一律改成 let。"): asked once,
+    unless that thing only comes after the rule ("代码块一律用 4 空格缩进，把这段
+    代码重新排一下。")."""
+    said = {m[0] for m in LASTS.finditer(sentence)}
+    if said == {"一律"} and AT_HAND.search(re.split("[，,；;]", sentence.split("一律", 1)[0])[-1]):
+        return False
+    return bool(said) and ABOUT.search(sentence) is None
 
 
 # A remark the user limits to this machine ("si falla por la db es normal en
