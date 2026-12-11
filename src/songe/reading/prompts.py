@@ -774,6 +774,16 @@ NAMED = """
 The agent will read lesson and short in another conversation, where it does not see this feedback. Do not write "the feedback" or "the user specified" in them. Both must name {names}."""
 
 
+# "the one specified in the project's feedback", "the approved command from the
+# feedback", "the way the feedback says"; not "use the feedback of every guess",
+# "the feedback shows that rg is missing" or "show feedback after a click".
+FROM_FEEDBACK = re.compile(
+    r"\b(?:specified|provided|given|stated|named|mentioned|shown|described|listed|requested|indicated)\s+(?:in|by|from)\s+(?:[\w'’]+\s+){0,3}feedback\b"
+    r"|\bfrom\s+the\s+(?:[\w'’]+\s+)?feedback\b|\bfollow\s+the\s+(?:[\w'’]+\s+)?feedback\b|\bthe\s+way\s+the\s+feedback\b",
+    re.I,
+)
+
+
 def given(said):
     """The names a piece of feedback gives: in backticks, or with a mark in
     them (NAME). Of a command its first two words, and of a path or a command
@@ -800,7 +810,7 @@ def points_back(text, said, user=False):
     text, names = str(text or "").lower(), [name.lower() for name in given(said)]
     if not text or any(name in text for name in names):
         return False
-    if re.search(r"\bfeedback\b", text) and "feedback" not in str(said).lower():
+    if FROM_FEEDBACK.search(text) and "feedback" not in str(said).lower():
         return True
     return user and bool(names) and bool(AS_THE_USER.search(text))
 
@@ -816,6 +826,29 @@ def leaves_out(text, said):
     return bool(names) and not any(name.lower() in str(text or "").lower() for name in names)
 
 
+def wished(said):
+    """The part of a user's message whose names its lesson has to keep: the
+    sentences that say the wish lasts, each up to the clause that says what
+    lasts ("From now on run the tests first, tests/test_api.py was red" is
+    about no file); all of it when such a sentence only points at another one
+    ("Remember that for future lookups."). "" when nothing in it lasts: a
+    one-off is about the task at hand, and so are its names."""
+    from .rules import DEICTIC, SENTENCES
+
+    # A log pasted under the rule is not part of it; what a colon announces is.
+    said = re.sub(r"([:：])\s+(?:```\w*\s+)?", r"\1 ", str(said))
+    lines = (" ".join(line.split()) for line in said.splitlines())
+    lasting = [s for line in lines for s in SENTENCES.split(line) if lasts(s)]
+    if any(DEICTIC.search(s) or re.match(r"\W*(?:please )?remember (?:this|that)\b[^:]*$", s, re.I) for s in lasting):
+        return said
+    out = []
+    for sentence in lasting:
+        clauses = re.split(r"(?<=[,;]\s)|(?<=[，；])", sentence)
+        parts = ("".join(clauses[:n]) for n in range(1, len(clauses) + 1))
+        out.append(next((p for p in parts if lasts(p) and re.search(r"\w", LASTS.sub(" ", p))), sentence))
+    return " ".join(out)
+
+
 def naming_sentence(message):
     """The user's message as a note (own_words), or the one sentence of it that
     gives a name: "All API specs are under `docs/specs/`. Remember that and
@@ -828,7 +861,7 @@ def naming_sentence(message):
     naming = [
         s.strip()
         for s in SENTENCES.split(" ".join(str(message).split()))
-        if given(s) and len(s) <= 140 and not DEICTIC.search(s) and not POINTS_BACK.search(s)
+        if given(s) and len(s) <= 90 and not DEICTIC.search(s) and not POINTS_BACK.search(s)
     ]
     lasting = [s for s in naming if lasts(s)]
     one = lasting if len(lasting) == 1 else naming
@@ -902,7 +935,7 @@ def turn_verdict(answer, message="", earlier="", copies=True):
         return "lasting", ""
     if not voiced(wish, message) and voiced(wish, f"{earlier}\n{message}") < 1:
         return "lasting", own_words(message)
-    names = named(message)
+    names = named(wished(message) or message)
     if names and not any(n.lower() in wish.lower() for n in names):
         # The user named what they want and the wish keeps none of it. Live
         # (Qwen3.8-27B, issue #231): "styled-components + export default.

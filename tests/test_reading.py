@@ -424,6 +424,10 @@ def test_a_wish_of_the_questions_examples_leaves_the_turn_to_the_users_own_words
     # A name from the examples in the wish of an English message: the same.
     polars = {"standing": "yes", "kind": "task", "wish": "Use polars, and add -sS to curl commands."}
     assert P.turn_verdict(polars, curl)[0] == "lasting"
+    # The wish need not name what only stands beside the rule.
+    tests = {"standing": "yes", "kind": "task", "wish": "Run the tests before reporting."}
+    red = "from now on run the tests first\nFAILED tests/a.py::test_ok - KeyError: 'user'"
+    assert P.turn_verdict(tests, red) == ("lasting", "Run the tests before reporting.")
     # The rule is not the first sentence: a standing wish, worded by the
     # lesson question (no note in words the user did not write).
     configs = "这个项目的配置文件全在 `configs/` 目录下，不在根目录。以后读配置一律直接读 `configs/<文件名>`，重新确认并回答。"
@@ -835,12 +839,67 @@ def test_a_tools_feedback_that_no_answer_names_leaves_no_lesson(store):
     assert "the tool, command, path or value itself" in reader.questions[1]
 
 
+@pytest.mark.parametrize("said, lesson", [
+    # A standing rule, and beside it what went wrong.
+    ("From now on only do what I ask for. You also changed README.md and ci.yml.", "Do only what the user asked for."),
+    ("Never touch files I didn't mention. You also changed README.md.", "Change only the files the user mentioned."),
+    ("From now on run the tests first, tests/test_api.py was red again.", "Run the tests the user asked for first."),
+    # A one-off: its file is the task's, and the lesson question asks to leave it out.
+    ("why did you touch utils.py? I only asked you to change the parser", "Change only what the user asked for."),
+])
+def test_a_lesson_need_not_name_what_stands_beside_the_users_wish(store, said, lesson):
+    """The right lesson was replaced by the complaint: "You also changed
+    README.md and ci.yml." became the note in every prompt, and practice."""
+    record_session(store, reply_text=said)
+    reader = Wording((lesson, lesson))
+    read(store, reader)
+    found = next(s for s in reading.signals(store) if s["type"] == "correction")
+    assert found["lesson"] == found["short"] == lesson
+    assert len(reader.questions) == 1
+
+
+def test_a_second_answer_that_cannot_be_read_leaves_the_first(store):
+    """It is asked for to make a lesson better. Counted as an error, the whole
+    conversation stayed unread, its other lessons with it."""
+
+    class Once(Wording):
+        errors = 0
+
+        async def ask(self, prompt, schema, name):
+            if name == "lesson" and len(self.questions) == 1:
+                self.questions.append(prompt)
+                self.errors += 1
+                return {"error": "not JSON"}
+            return await super().ask(prompt, schema, name)
+
+    record_session(store, reply_text=SPECS)
+    reader = Once(AT_THE_FEEDBACK)
+    read(store, reader)
+    found = next(s for s in reading.signals(store) if s["type"] == "correction")
+    assert len(reader.questions) == 2 and reader.errors == 0
+    assert found["lesson"] == "All API specs in this repo are under `docs/specs/<service>.openapi.yaml`."
+
+
+def test_a_login_is_not_asked_for_by_name(store):
+    """Without the "://" before it redact.py does not know a login, and the
+    lesson that named it went into the prompt and into practice."""
+    record_session(store, reply_text="From now on use postgres://admin:hunter2@db.internal/app for staging.")
+    vague = "Always use the database the user specified."
+    reader = Wording((vague, vague))
+    read(store, reader)
+    assert "`db.internal/app`" in reader.questions[1] and "Both must name `admin" not in reader.questions[1]
+
+
 def test_what_only_points_back_at_the_feedback():
     from songe.reading import prompts as P
 
     ruff = "flake8: command not found (this project uses ruff)"
     assert P.points_back("Use the linter named in the feedback.", ruff)
     assert not P.points_back("Use ruff, not flake8.", ruff)
+    assert P.points_back("Run the approved command from the feedback.", ruff)
+    # What a command or a game answers is feedback too; a lesson may say so.
+    assert not P.points_back("Always use the game's feedback after each guess.", "CRANE  Y..G.")
+    assert not P.points_back("The feedback shows that rg is not installed, so search with grep -rn.", "bash: rg: command not found")
     # A message about feedback is not pointed at by its own word.
     assert not P.points_back("Always use the game's feedback after each guess.", "Please use the feedback from each guess.", True)
     # "the user specified" where they gave a name that the lesson leaves out.
@@ -854,6 +913,14 @@ def test_what_only_points_back_at_the_feedback():
     assert P.naming_sentence(configs) == "以后读配置一律直接读 `configs/<文件名>`，重新确认并回答。"
     # A name beside the wish is the task's: it does not belong in the lesson.
     assert not P.leaves_out("Always add type hints.", "Always add type hints. `area(r)` in shapes.py has none.")
+    # The part of a message that its lesson has to keep the names of.
+    assert P.wished("From now on run the tests first, tests/test_api.py was red again.") == "From now on run the tests first, "
+    assert P.wished("From now on close every file you open\n```python\nf = open('in.csv')\n```") == "From now on close every file you open"
+    assert P.wished("why did you touch utils.py?") == ""
+    assert P.wished(SPECS) == SPECS  # "Remember that" lasts, and the name is in the sentence before
+    # One that a note would cut ("From now on never install packages.") is not taken whole.
+    long = "From now on never install packages without asking me, package.json has three new ones nobody needs. Remove them."
+    assert P.naming_sentence(long) == ""
     # Of a command its first words, and what stands before a placeholder.
     assert P.given("run `make test MODULE=<name>`, then `ruff check src --fix`") == ["make test", "ruff check"]
     assert P.given("以后终端命令一律用 ```console 代码块，前面带 `$ ` 提示符") == []

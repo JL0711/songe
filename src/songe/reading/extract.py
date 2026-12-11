@@ -11,6 +11,7 @@ drift-set material, a contradicted one is not.
 import json
 import re
 
+from ..redact import redact_secrets
 from . import prompts as P
 from .rules import extract as rule_signals
 from .rules import voiced
@@ -334,6 +335,10 @@ class Session:
         same question asked once more, or the user's own words. One that still
         only points back is no lesson (the signal stays)."""
 
+        wanted = redact_secrets(P.wished(text) if user else text)
+        if user and not P.given(wanted):
+            return lesson  # the names beside what lasts are those of the task at hand
+
         def blind(answer):
             return [
                 k for k in ("lesson", "short")
@@ -341,8 +346,11 @@ class Session:
             ]
 
         if len(blind(lesson)) == 2:
-            names = ", ".join(f"`{name}`" for name in P.given(text)[:4])
+            names = ", ".join(f"`{name}`" for name in P.given(wanted)[:4])
+            errors = getattr(self.model, "errors", 0)
             again = await worded(P.NAMED.format(names=names or "the tool, command, path or value itself"))
+            if "error" in again and hasattr(self.model, "errors"):
+                self.model.errors = errors  # the first answer stands: nothing of the session is unread
             lesson = again if again.get("lesson") else lesson
         vague = blind(lesson)
         if len(vague) == 2:
