@@ -3,6 +3,7 @@
 import asyncio
 from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -1572,6 +1573,62 @@ def test_a_size_held_by_the_card_is_tried_again_after_a_day(monkeypatch):
     assert not left_alone(1) and left_alone(1, needed_bytes=20 * GB)
 
 
+async def test_a_size_stopped_by_a_game_waits_for_what_the_card_has_now(config, store, monkeypatch):
+    """A game came onto the card while a size was measured. Held with the 11 GB
+    free before that run, the size waited for more than the card ever has, also
+    when the game had left: the model trained at a smaller one for a day."""
+    import time
+
+    scheduler = schedule.Scheduler(config, store, SimpleNamespace(), SimpleNamespace())
+    monkeypatch.setattr(schedule.asyncio, "sleep", AsyncMock())
+    scheduler.calibration_started = started = time.time()
+    size = {"kind": "sequence", "needed_bytes": 3 * GB, "card_free_bytes": 11 * GB, "alone": True}
+    earlier, new = size | {"sequence": 2048, "at": started - 60}, size | {"sequence": 900, "at": started + 60}
+
+    async def settled(*free):
+        store.set("calibration", {"held": [earlier, new]})
+        monkeypatch.setattr(scheduler, "cards_free", lambda: list(free))
+        await scheduler.settle_held()
+        return [h["card_free_bytes"] // GB for h in store.get("calibration")["held"]]
+
+    assert await settled(5 * GB) == [11, 5]  # the game is still there
+    assert await settled(11.5 * GB) == [11, 11]  # nothing else was on the card
+    assert await settled() == [11, 11]  # the card cannot be read
+
+
+def test_a_size_stopped_by_a_game_is_tried_once_the_served_model_is_put_away(store, monkeypatch):
+    """The game has left, and Songe's own server has loaded its model in the
+    room: the card never shows the size more free than it had. It does while
+    that model is put away for a night."""
+    from songe.platform import Accel
+
+    size = {"sequence": 900, "kind": "sequence", "needed_bytes": 3 * GB, "card_free_bytes": 5 * GB,
+            "alone": True, "at": calibration_state.time.time()}
+    memory = {"sequence": 2048, "kind": "sequence", "needed_bytes": 30 * GB, "alone": True}
+    store.set("calibration", {"held": [size, memory]})
+
+    def read(free):
+        sample = Snapshot(32 * GB, 20 * GB, vram=(Accel("cuda", "gpu", 12 * GB, int(free * GB)),))
+        calibration_state.release_held(store, sample)
+        held = store.get("calibration")["held"]
+        return [h["alone"] for h in held], calibration_state.still_held(held[0], sample, GB)
+
+    assert read(5.2) == ([True, True], True)
+    assert read(11) == ([False, True], False)
+    assert read(5.2) == ([False, True], False)  # also with the model served again
+
+
+def test_the_sizes_a_card_has_no_room_for_are_over_together():
+    """Each ended a day after it was held: the model was loaded for one that
+    the next smaller one still held."""
+    size = {"kind": "sequence", "response_tokens": 512, "needed_bytes": 3 * GB, "alone": True}
+    saved = {}
+    calibrate.hold(saved, size | {"sequence": 4096, "needed_bytes": 20 * GB, "at": 1})  # for system memory
+    calibrate.hold(saved, size | {"sequence": 2048, "card_free_bytes": 11 * GB, "at": 2})
+    calibrate.hold(saved, size | {"sequence": 1024, "card_free_bytes": 11 * GB, "at": 3})
+    assert [(h["sequence"], h["at"]) for h in saved["held"]] == [(4096, 1), (2048, 3), (1024, 3)]
+
+
 def test_what_a_size_leaves_on_the_card_is_not_counted_for_the_next(config, store, measured, monkeypatch):
     """Live (RTX 5070 Ti, qwen3:4b in 4-bit): the card's peak grew with each
     size of a run, 6.5 to 9.5 GB over eight of them, and one of them measured
@@ -1963,21 +2020,28 @@ def test_a_load_stopped_after_the_settings_changed_is_not_repeated(loading, conf
     assert loading.attempt() and "load_stopped_bytes" not in store.get("calibration")
 
 
-@pytest.mark.parametrize("rule, held", [("admission_prediction", True), ("critical_pressure", False)])
-def test_a_model_that_trains_waits_its_turn_to_measure_more(config, store, rule, held):
+@pytest.mark.parametrize("rule, loading, held", [
+    ("admission_prediction", False, True), ("critical_pressure", False, False), ("critical_pressure", True, True),
+])
+def test_a_model_that_trains_waits_its_turn_to_measure_more(config, store, rule, loading, held):
     """A try that only waited for memory was taken for this machine's edge, as
     a stop of a longer size is, and the next one started at once: a child
-    every two minutes."""
+    every two minutes. So was one stopped while it loaded the model."""
     from songe.models import registry
 
     registry.migrate(config, store)
     learner = store.scoped("base-test")
     row = {"sequence": 900, "response_tokens": config.response_tokens, "token_chunk": 32, "accumulation": 4}
-    learner.set("calibration", {"rows": [row]})
+    learner.set("calibration", {"rows": [row], "loading": loading})
     learner.set("last_memory_stop", {"stop_reason": {"rule": rule}})
     scheduler = schedule.ModelScheduler(config, store, SimpleNamespace(), SimpleNamespace())
     scheduler.note_memory_hold("base-test", memory_stop=True, calibrating=True)
     assert bool(learner.get("memory_hold")) is held
+    # A pressed Dream: a memory wait, or the edge of what fits.
+    launch = {"model": "base-test", "requested": True, "nights": 0, "at": calibration_state.time.time() - 1}
+    scheduler.carry_on("base-test", launch, calibrating=True, failed=False, interrupted=True,
+                       stopped_by="memory guard", memory_stop=True)
+    assert bool(learner.get("dream_capacity_edges")) is (rule != "admission_prediction" and not loading)
 
 
 @pytest.mark.parametrize("fits, longest", [(300, None), (520, None), (700, 672), (900, 847)])

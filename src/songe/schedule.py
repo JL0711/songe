@@ -57,6 +57,7 @@ def answers(url, timeout=3.0):
 PRESSING = contextvars.ContextVar("pressing", default=None)
 AGENT_FOLLOWUP_SECONDS = 300
 RETRY_FIRST_SECONDS = 300  # after an error, wait 5m, then 10m, 20m ... at most 1 day
+UNLOAD_WAIT_MAX = 3600  # after putting the served model away for nothing, at most 1 hour
 RETRY_MAX_SECONDS = 86400
 
 
@@ -484,7 +485,7 @@ class Scheduler:
         self.config, self.store, self.upstream = config, store, upstream
         self.platform = platform or current()
         self.root = store.root
-        self.unload_retry_at = 0.0
+        self.unload_retry_at, self.unloads_in_vain = 0.0, 0
         self.returning = False
         self.reason = "Waiting for experience"
         self.last_traffic = time.monotonic()
@@ -914,6 +915,36 @@ class Scheduler:
             return []
         return [card.memory_free for card in getattr(sample, "vram", ())]
 
+    async def settle_held(self):
+        """A size the graphics card had no room for waits until the card has
+        more free than before that run (still_held). A game started during the
+        run had the card then, not the size: with the run over and its memory
+        back, what is free now is what that size really had, if it is less."""
+        saved = self.store.get("calibration") or {}
+        since = getattr(self, "calibration_started", None) or 0
+        new = [
+            h
+            for h in saved.get("held", [])
+            if h.get("card_free_bytes") and h.get("at", 0) >= since
+        ]
+        if not new:
+            return
+        await asyncio.sleep(1)
+        free = sum(await asyncio.to_thread(self.cards_free))
+        if 0 < free < max(h["card_free_bytes"] for h in new):
+            for h in new:
+                h["card_free_bytes"] = min(h["card_free_bytes"], free)
+            self.store.set("calibration", saved)
+
+    def unloaded_in_vain(self, requested):
+        """The served model was put away and nothing fitted: not again soon,
+        and less often while it stays so. With a game on the card and work
+        waiting, the user's model was unloaded and loaded again every five
+        minutes, 253 times in a day."""
+        self.unloads_in_vain += 1
+        wait = retry_wait(1 if requested else self.unloads_in_vain)
+        self.unload_retry_at = time.monotonic() + min(wait, UNLOAD_WAIT_MAX)
+
     async def finish(self):
         await self.process.wait()
         # Errors back off and retry forever; memory stops and interruptions
@@ -987,6 +1018,7 @@ class Scheduler:
             from .sleep.calibrate import collect_calibration, derive_keys
 
             collect_calibration(self.root, self.store)
+            await self.settle_held()
             calibrated = (
                 Config.for_model(self.root, self.config.model_key)
                 if self.config.model_key
@@ -1170,7 +1202,7 @@ class Scheduler:
             # The model server is closed: nothing of ours is loaded there.
             reclaimable = 0
         calibration = self.store.get("calibration") or {}
-        from .sleep.calibration_state import needs_growth
+        from .sleep.calibration_state import needs_growth, release_held
 
         pending = await asyncio.to_thread(pending_export, self.config, self.store)
         exporting = pending is not None
@@ -1335,6 +1367,7 @@ class Scheduler:
                 )
 
                 self.observe_memory(sample)
+                release_held(self.store, sample)
                 trained = needs_sizing and await asyncio.to_thread(
                     past_training, self.config, self.store
                 )
@@ -1379,8 +1412,8 @@ class Scheduler:
                     )
                     self.reason = waiting_reason(sample, self.pressure_history.data, needed)
                     self.note_fit_wait(sample, needed)
-                    # The estimate was optimistic: do not unload again soon.
-                    self.unload_retry_at = time.monotonic() + RETRY_FIRST_SECONDS
+                    # The estimate was optimistic.
+                    self.unloaded_in_vain(requested)
                     await self.restore()
                     return
                 if sizing:
@@ -1431,7 +1464,7 @@ class Scheduler:
                         # pressed Dream ends with a note instead of retrying
                         # without end.
                         self.note_fit_wait(sample, needed)
-                        self.unload_retry_at = time.monotonic() + RETRY_FIRST_SECONDS
+                        self.unloaded_in_vain(requested)
                         await self.restore()
                         return
                 if sizing is None:
@@ -1486,7 +1519,7 @@ class Scheduler:
                     argv += ["--sizing", json.dumps(sizing)]
                 self.calibrating = upgrade_calibration
                 self.exporting = exporting
-                self.calibration_started = time.time()
+                self.calibration_started, self.unloads_in_vain = time.time(), 0
                 self.store.event(
                     "start",
                     "measuring what this machine can train"
@@ -2956,11 +2989,13 @@ class ModelScheduler(Scheduler):
         learner = self.installation_store.scoped(model)
         reason = (learner.get("last_memory_stop") or {}).get("stop_reason") or {}
         rule = "device_exhausted" if full_card(reason) else reason.get("rule")
+        calibration = learner.get("calibration") or {}
         edge = (
             calibrating
             and memory_stop
             and rule != "admission_prediction"
-            and can_train(self.config_for(model), learner.get("calibration"))
+            and not calibration.get("loading")
+            and can_train(self.config_for(model), calibration)
         )
         if not memory_stop or edge:
             learner.set("memory_hold", None)
@@ -3080,6 +3115,7 @@ class ModelScheduler(Scheduler):
             memory_stop
             and calibrating
             and not (rule == "admission_prediction" and done)
+            and not calibration.get("loading")  # it had not come to a size yet
             and any(r.get("sequence") for r in calibration.get("rows", []))
             and can_train(self.config_for(model), calibration)
         )

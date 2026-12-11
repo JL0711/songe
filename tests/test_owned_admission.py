@@ -91,6 +91,37 @@ async def test_owned_server_is_parked_before_final_admission(admission, released
         a.upstream.park.assert_awaited_once()
 
 
+async def test_a_model_put_away_for_nothing_is_put_away_less_often(admission, store, monkeypatch):
+    """A game stayed on the card all day with work waiting: the user's model
+    was unloaded and loaded again every five minutes, 253 times."""
+    a = admission
+    a.state.released, clock = False, SimpleNamespace(now=schedule.time.monotonic() + 86400)
+    monkeypatch.setattr(schedule.time, "monotonic", lambda: clock.now)
+
+    async def waits(requested):
+        store.set("requested_sleep", requested)
+        a.state.parked = False
+        unloads = a.upstream.park.await_count
+        await a.scheduler.tick()
+        assert a.upstream.park.await_count == unloads + 1
+        return (a.scheduler.unload_retry_at - clock.now) / 60
+
+    waited = []
+    for _ in range(6):
+        waited.append(await waits(requested=False))
+        clock.now = a.scheduler.unload_retry_at + 1
+    assert waited == [5, 10, 20, 40, 60, 60]
+    assert await waits(requested=True) == 5  # a pressed Dream asks again soon
+    # A run that starts ends the row.
+    clock.now = a.scheduler.unload_retry_at + 1
+    a.state.parked, a.state.released = False, True
+    await a.scheduler.tick()
+    a.spawn.assert_awaited_once()
+    await a.scheduler.guard_task
+    a.scheduler.worker_err.close()
+    assert a.scheduler.unloads_in_vain == 0
+
+
 async def test_an_external_server_is_not_parked_to_discover_its_memory(admission):
     a = admission
     a.state.owned = False

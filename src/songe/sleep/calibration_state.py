@@ -229,6 +229,23 @@ def still_held(held, sample, margin):
     )
 
 
+def release_held(store, sample):
+    """`sample` was read with the served model off the card, for a run. With it
+    on the card, what a game had taken can come back without still_held seeing
+    it: a size the game had stopped stayed held for a day. One that this
+    reading no longer holds gets its try (card_freed) once the run is over."""
+    saved = store.get("calibration") or {}
+    over = [
+        h
+        for h in saved.get("held", [])
+        if h.get("card_free_bytes") and h.get("alone") and not still_held(h, sample, 0)
+    ]
+    for h in over:
+        h["alone"] = False
+    if over:
+        store.set("calibration", saved)
+
+
 def memory_freed(store, config=None):
     """A size held for lack of free memory is retried once that much is free."""
     saved = store.get("calibration") or {}

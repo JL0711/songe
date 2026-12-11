@@ -480,7 +480,15 @@ def hold(saved, entry):
     """Leave a size memory stopped alone for now (still_held), and count it."""
     from .calibration_state import held_key
 
-    saved.setdefault("held", []).append(entry)
+    held = saved.setdefault("held", [])
+    if entry.get("card_free_bytes"):
+        # The longer sizes the card had no room for wait for this one, and are
+        # over with it: a day later each ended on its own, and the model was
+        # loaded for a size that the next one still held.
+        for h in held:
+            if h.get("card_free_bytes"):
+                h["at"] = entry["at"]
+    held.append(entry)
     retries = saved.setdefault("held_retries", {})
     retries[held_key(entry)] = retries.get(held_key(entry), 0) + 1
 
