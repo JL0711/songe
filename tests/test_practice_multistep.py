@@ -79,7 +79,7 @@ class Acting(Writer):
             self.asked.append(name)
             self.prompts.append(prompt)
             first = prompt.split("Answer A:\n", 1)[1].split("\n\nAnswer B:", 1)[0]
-            return {"follows": "A" if self.teacher[-1] in first else "B"}
+            return {"follows": "A" if (self.teacher[-1] or "Done.") in first else "B"}
         return await super().ask(prompt, schema, name, temperature=temperature, max_tokens=max_tokens)
 
     async def reply(self, messages, *, max_tokens, temperature=0, think=None, tools=None):

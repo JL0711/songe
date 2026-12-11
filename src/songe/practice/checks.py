@@ -414,7 +414,10 @@ async def changes(row, signal, reader, *, agent=False, frame=None):
         # 2026-12-09: the teacher ran ./scripts/dbctl history, the student said
         # alembic was missing and stopped, and the only tool scene of 24 that
         # was walked to its step was dropped here).
-        if not (is_the_step(taught, intended, said) and where_due(plain, intended, said)):
+        # Where the student was followed, plain is what it did in place of the
+        # step (at_its_own_step); not in a row that inherit asks again.
+        own = frame and "own_steps" in (row.get("walk") or {})
+        if not (is_the_step(taught, intended, said) and (own or where_due(plain, intended, said))):
             return False, why | {"changes": "not both at the step"}, taught
         # A lesson that names its program, path or prefix needs no judge where
         # only the answer with the note uses it: `ruff check src` against
@@ -463,9 +466,10 @@ async def changes(row, signal, reader, *, agent=False, frame=None):
 
 async def at_its_own_step(row, reader, context, plain, taught, intended, said, frame):
     """(context, plain, taught) where the two are compared: where the teacher
-    took the step, or, when the model without the note only looked around
-    there, where it comes to the step itself (walk.on_its_own) if the teacher
-    takes the step there too. The scene is then trained from that point. An
+    took the step, or, when the model without the note did something else
+    there, where it comes to the step itself or does another thing in its place
+    (walk.on_its_own), if the teacher takes the step there too. The scene is
+    then trained from that point, after `own_steps` calls of that model. An
     answer with no text and no call (a model that reasoned until its tokens
     were used up) looks at nothing, and is compared as it is."""
     from ..sleep.prompts import practice_messages
@@ -478,12 +482,14 @@ async def at_its_own_step(row, reader, context, plain, taught, intended, said, f
     if not found:
         return context, plain, taught
     there, own, steps = found
-    noted = await act(reader, practice_messages(there, row["teacher_note"], tools=True), row.get("tools"))
-    if not is_the_step(noted, intended, said):
-        return context, plain, taught
+    if steps:
+        noted = await act(reader, practice_messages(there, row["teacher_note"], tools=True), row.get("tools"))
+        if not is_the_step(noted, intended, said):
+            return context, plain, taught
+        taught = noted | {"finished": True, "reasoned": False}
+        row.update(later=later_steps(row) + steps, step_context=there)
     row["walk"]["own_steps"] = steps
-    row.update(later=later_steps(row) + steps, step_context=there)
-    return there, own, noted | {"finished": True, "reasoned": False}
+    return there, own, taught
 
 
 def acted_on(answer):

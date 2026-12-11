@@ -35,6 +35,7 @@ from .frame import (
     ALIASES,
     Workspace,
     add_step,
+    as_command,
     computed,
     file_kind,
     is_shell,
@@ -91,7 +92,10 @@ def arguments(call):
 
 
 def first(args, *names):
-    return next((str(args[n]) for n in names if args.get(n) not in (None, "")), "")
+    """The first of these arguments that is given, as text: the command of
+    Codex's older shell is a list (["bash", "-lc", "cat a.py"])."""
+    value = next((args[n] for n in names if args.get(n) not in (None, "")), "")
+    return as_command(value) if isinstance(value, list) else str(value)
 
 
 def lead(command):
@@ -145,7 +149,9 @@ def due(intended):
 # A command that reads a file, one that looks for a text, and the file that a
 # command writes.
 READING = re.compile(r"\s*(?:cd \S+ && )?(?:cat|head|tail|less|more|bat)\s+(?:-\S+\s+(?:\d+\s+)?)*([^\s|;&<>]+)\s*(?:$|[|;&])")
-LOOKING_FOR = re.compile(r"\s*(?:cd \S+ && )?(?:git grep|e?grep|rg|ag|ack)\s+(?:-\S+\s+)*(\"[^\"]*\"|'[^']*'|[^\s|;&<>]+)")
+LOOKING_FOR = re.compile(
+    r"\s*(?:cd \S+ && )?(?:git grep|e?grep|rg|ag|ack)\s+(?!\w+=)(?:-[gtABCm]\s+\S+\s+|-\S+\s+)*(\"[^\"]*\"|'[^']*'|[^\s|;&<>]+)"
+)
 WRITING = re.compile(
     r"(?<![\d&>=-])>{1,2}\s*['\"]?([\w./@~-]+)|\btee\s+(?:-a\s+)?['\"]?([\w./@~-]+)|\bsed\s+-i\b[^|;&]*\s['\"]?([\w./@~-]+)['\"]?\s*$"
 )
@@ -222,7 +228,10 @@ def is_the_step(answer, intended, lesson=""):
     if is_shell(tool):
         command = re.sub(r"\s+", " ", first(args, *ALIASES["command"]))
         want = lead_due(given).removeprefix("./")  # scripts/dbctl is ./scripts/dbctl
-        return is_shell(name) and bool(want) and want in command and not _only_named(command, _command(intended))
+        return (
+            is_shell(name) and bool(want) and want in command and not _only_named(command, _command(intended))
+            and not _other_use({"tool": name, "args": args}, intended, lesson)
+        )
     return name.lower() == tool.lower()
 
 
@@ -275,9 +284,16 @@ DUE_AGAIN = re.compile(
     r"|再|重[新跑]|最[后後]|完成|もう一度|たら",
     re.I,
 )
-# The words of a step that comes before another one, and of a lesson that limits
-# what is done (on_its_own): "Ask me before you delete anything", "just answer".
-DUE_FIRST = re.compile(r"\b(?:before|first|prior to|bevor|zuerst|antes|primero)\b|先|[之以]前|前に", re.I)
+# The words of a step that comes before another one, of what else is done and
+# when (up_to_the_first), and of a lesson that limits what is done
+# (on_its_own): "Ask me before you delete anything", "just answer".
+DUE_FIRST = re.compile(
+    r"\b(?:before|first|and then|prior to|bevor|zuerst|erst|vor(?! allem)|antes|primero|avant|d['’]abord)\b|先|(?<![当當目从從])前(?![端面缀綴者])",
+    re.I,
+)
+OTHER_THAN = re.compile(
+    r"\b(?:before|after|when(?:ever)?|once|prior to|bevor|vor|antes|avant|then|(?<=first )and)\b.*|(?:[再才]|然[后後]).*|.*[前后後]", re.I
+)
 LIMITS = re.compile(r"\b(?:only|just)\b|[只仅僅]", re.I)
 # A clause that says where a file goes: a verb of placing, and the path at its
 # end. Not "Everything that goes into src/ needs a test."
@@ -507,6 +523,7 @@ def way(step, lesson):
         for program, sub in _ran(step, named)
     }
     out |= {w for w in _marked(step, named) if not w.endswith("/") or _marked(_bare(step), {w})}
+    out |= {f"/{program}" for program, _ in _ran(step, named)} & named  # `scripts/dbctl up` runs ./scripts/dbctl
     # Its own name, as the lesson gives it: config.yaml is not `configs/`.
     own = _path(step).lower().rstrip("/").rsplit("/", 1)[-1]
     return out | ({own} if {own, own.rsplit(".", 1)[0]} & named else set())
@@ -520,13 +537,30 @@ def way_of(action, lesson):
     return way({"tool": calls[0].get("name") or "", "args": arguments(calls[0])}, lesson) if calls else set()
 
 
+def _other_use(step, due, lesson):
+    """Whether a step runs the program due for something else: `gh release
+    list` where the lesson has `gh release create`, `helm list` for `helm
+    upgrade`. Where it names the program alone ("Use ./scripts/dbctl, never
+    alembic"), any call of it is what it asks for. Of a family of commands
+    the second word is compared anyway."""
+    for program in {_base(program) for program, sub in programs(_command(due)) if not sub}:
+        called = rf"(?<![\w-]){re.escape(program)}((?:\s+[a-z][\w:-]*(?!\S))*)"
+        right, mine = ([words.split() for words in re.findall(called, _command(one).lower())] for one in (due, step))
+        wanted = right[0] if right else []
+        while wanted and " ".join([program, *wanted]) not in lesson.lower():
+            wanted.pop()
+        if mine and all(words[: len(wanted)] != wanted[: len(words)] for words in mine):
+            return True
+    return False
+
+
 def goes_its_way(step, due, lesson):
     """Whether a step uses what the lesson names as the step due does (way).
     Where that runs a program of the lesson, the folder it works on is not
     enough: for "After changing src/, run pytest" neither a look at
     src/cart.py nor its change is the `pytest src/` that is due."""
     runs = _ran(due, _named(asked_for(lesson)))
-    return any(not (runs and w.endswith("/")) for w in way(step, lesson) & way(due, lesson))
+    return any(not (runs and w.endswith("/")) for w in way(step, lesson) & way(due, lesson)) and not _other_use(step, due, lesson)
 
 
 def all_of_it(answer, intended, rule):
@@ -544,11 +578,23 @@ def all_of_it(answer, intended, rule):
     step = {"tool": call.get("name") or "", "args": arguments(call)}
     asked, target = _named(asked_for(rule)), _target(_bare(step))
     has, theirs = _named(target), _named(_target(_bare(intended)))
-    needed = {w for w in asked if "/" not in w and (w in theirs or re.match(r"--?\w", w))}  # way() compares the paths
+    needed = {w for w in asked if "/" not in w and w in theirs}  # way() compares the paths
     if not needed <= has or (_named(rule) - asked) & set(target.split()) or COMMIT_MESSAGE.search(rule.replace("`", " ")):
         return False
-    if deed(step["tool"], step["args"])[0] == "write":
-        return _placed(rule)
+    # Flags as they are written: `git branch -D` is not -d. Where the rule
+    # forbids one, any that the step due does not have can be it (-f for
+    # --force). And `brew upgrade` is not `brew upgrade <name>`.
+    wanted, given, mine, right = (
+        set(re.findall(r"(?<![^\s`'\"])--?[A-Za-z][\w-]*", text)) for text in (asked_for(rule), rule, _command(step), _command(intended))
+    )
+    if not wanted <= mine or given - wanted and mine - right or has <= asked and "<" in asked_for(rule):
+        return False
+    # A file put where the rule says can break the rest of it: "ADRs live in
+    # docs/adr/, with a number in front". So can `cp 1.png docs/img/`, which
+    # has no more of its rule than the folder.
+    put = not (_looks(step) or _only_git(step)) and all(w.endswith("/") for w in way(step, rule))
+    if put or deed(step["tool"], step["args"])[0] == "write":
+        return _placed(rule) and bool(way(step, asked_for(rule).strip(" .\n").rsplit("\n", 1)[-1]))
     return not _only_git(step) or not all(w.isalpha() for w in has & asked | _marked(step, asked))
 
 
@@ -581,6 +627,8 @@ def where_due(answer, intended, lesson):
     if not calls:
         return is_the_step(answer, intended) or bool(str(answer.get("content") or "").strip())
     step = {"tool": calls[0].get("name") or "", "args": arguments(calls[0])}
+    if _other_use(step, intended, lesson):
+        return False  # `helm list` where `helm upgrade` is due
     (done, this), (wanted, that) = deed(step["tool"], step["args"]), deed(intended.get("tool"), intended.get("args") or {})
     if done == wanted == "read" or done == wanted == "write" and _placed(lesson):
         # The file it is about, looked for in another place or under another
@@ -628,9 +676,53 @@ def _empty(step):
     return needs and not any(str(v).strip() for v in (step.get("args") or {}).values())
 
 
+def up_to_the_first(steps, rule):
+    """The right steps up to the one that a lesson puts first: the plan for
+    "Run `terraform plan` before `terraform apply`". At the apply, an agent
+    does the same with the lesson and without it. That step has the most words
+    of the lesson, beside those that say when (OTHER_THAN). Where none has any,
+    it is the last one before a commit ("Run the tests before you commit"), or
+    else the first one ("Write the test before the code"); a look only where
+    the lesson asks for one ("Read a file before you edit it").
+
+    `git diff --staged && git commit -m x` is two steps here, and so it is for
+    "Stage files by name, never with `git add -A`", which has no order. Not for
+    a lesson about the commit message."""
+    from .checks import COMMIT_MESSAGE
+
+    ordered = DUE_FIRST.search(rule)
+    if COMMIT_MESSAGE.search(rule) or not (ordered or COMMITTING.search(rule)):
+        return steps
+    apart = []
+    for step in steps:
+        line = re.match(r"([^'\"]+?)\s*(?:&&|;)\s*(git (?:commit|push)\b.*)", "" if _reply(step) else _command(step), re.S)
+        parts = [*re.split(r"\s*(?:&&|;)\s*", line[1]), line[2]] if line else []
+        apart += [step | {"args": {"command": part}} for part in parts] or [step]
+    said = "\n".join(re.split(CLAUSE_ENDS, rule))
+    asked, later = OTHER_THAN.sub("", said), "\n".join(OTHER_THAN.findall(said))
+    named = _named(asked_for(asked) if ordered else asked)
+    # Without an order only commands count, not src/main.py for "Never push to main".
+    words = [
+        sum(_same(word, named) for word in _named(_target(_bare(step)))) if not _reply(step) and (ordered or _command(step)) else 0
+        for step in apart
+    ]
+    at, last = words.index(max(words)), len(apart) - 1
+    if not words[at]:
+        look, commits = bool(LOOKED_UP.search(asked)), COMMITTING.search(later)
+        # Not for "After a change run the tests before you report back", nor
+        # where they end in a reply: "Put the conclusion first".
+        after = not commits and re.search(r"\b(?:after|when(?:ever)?|once)\b|(?<!以)[后後]", rule, re.I)
+        if not ordered or _reply(steps[-1]) or after:
+            return steps
+        fit = [i for i, one in enumerate(apart) if not _empty(one) and _looks(one) == look and (look or not commits or not _only_git(one))]
+        at = fit[-1 if look or commits else 0] if fit else last
+    return apart[: at + 1] if at < last else steps
+
+
 def to_lesson_step(scene, lesson, rule=None):
     """(the scene with its right steps ending at the step its lesson is about,
-    how many right steps were cut).
+    how many right steps were cut). Where a lesson puts one step before
+    another, up_to_the_first says which; what follows is for any lesson.
 
     The writer is asked to end them there, and a small model goes on with
     what usually comes next. Live (qwen3:4b-instruct, 2026-12-09): scenes for
@@ -654,8 +746,10 @@ def to_lesson_step(scene, lesson, rule=None):
     if not isinstance(right, list) or not right:
         return scene, 0
     steps, lesson = list(right), str(lesson or "")
+    rule = lesson if rule is None else rule
     while len(steps) > 1 and _empty(steps[-1]):
         steps.pop()
+    steps = up_to_the_first(steps, rule)
     # "The message should name the module under src/" is about a commit's.
     committing = COMMITTING.search(lesson) or re.search(r"\bmessages?\b", lesson, re.I) and not _placed(lesson)
     level = [names(step, lesson) for step in steps]
@@ -685,13 +779,15 @@ def to_lesson_step(scene, lesson, rule=None):
     elif level[-1] == 2 and not _looks(steps[-1]) and not _placed(lesson):
         # "Read configuration files from configs/": the look at configs/app.conf
         # is its step, not what is then written there or says configs/ again.
-        # One clause has to say both: "Keep README.md short, people read it on
-        # their phone" is about the README as it is written.
-        clauses = [part for part in asked_for(lesson if rule is None else rule).splitlines() if LOOKED_UP.search(part)]
+        # One clause has to say both, or the next one "there": "Keep README.md
+        # short, people read it on their phone" is about the README as it is
+        # written. Of the user's words only an order ("Look in configs/!").
+        parts = re.sub(r"\n(?=.*(?:\bthere\b|那[里裡儿兒边邊]))", " ", asked_for(rule)).splitlines()
+        clauses = [part for part in parts if LOOKED_UP.search(part)]
+        clauses += [part for part in asked_for(lesson).splitlines() if LOOKED_UP.match(part.strip())]
         if looks := [i for i, step in enumerate(steps) if _looks(step) and any(names(step, part) == 2 for part in clauses)]:
             steps = steps[: looks[-1] + 1]
-    cut = len(right) - len(steps)
-    return (scene | {"right_steps": steps}, cut) if cut else (scene, 0)
+    return (scene | {"right_steps": steps}, max(len(right) - len(steps), 0)) if steps != right else (scene, 0)
 
 
 def before_lesson_step(scene, lesson, rule=None):
@@ -951,32 +1047,44 @@ async def walk(reader, scene, note, frame, messages, ws, lesson=""):
 async def on_its_own(reader, row, plain, intended, lesson, frame):
     """(the context at the step the agent takes without the note, its answer
     there, how many calls it made before), going on from where the teacher
-    took the step and the agent only looked around (`plain`). None when it
-    does not come to the step in OWN_STEPS calls, or does what the lesson
-    says on the way there, and when it does more than look where the lesson's
-    step comes first, or is a reply instead of a deed: after "Ask me before
-    you delete anything" it was trained to ask when the files were gone.
+    took the step and the agent did not (`plain`). None when it does not come
+    to the step in OWN_STEPS calls, or does what the lesson says on the way.
+
+    What it does before it ends its turn without the step, it does in place
+    of it: it writes the migration by hand for "Create migrations with `rails
+    generate`". So it does where the step comes first, or is a reply instead
+    of a deed: `rm -rf old` for "Ask me before you delete anything". It is then
+    compared at the first call that is more than a look, and trained before
+    it: after it, it was trained to ask when the files were gone.
 
     Both are compared, and the student is trained, where both take the step
     (checks.changes). Live (qwen3:4b-instruct, 2026-12-10): in 14 of the 30
     scenes dropped there the teacher ran `ruff check` and the student first
     read the file or searched for the error. What it does after that is the
     answer the lesson changes."""
+    from .checks import COMMIT_MESSAGE
     from .frame import at_step
 
     tools, rule = row.get("tools") or [], (row.get("signal") or {}).get("lesson") or lesson
-    late = DUE_FIRST.search(rule) or _reply(intended) and (NOT_DONE.search(rule) or LIMITS.search(rule))
+    # Not "the ticket number first in the commit message": that is the commit.
+    late = DUE_FIRST.search(rule) and not COMMIT_MESSAGE.search(rule) or _reply(intended) and (
+        NOT_DONE.search(rule) or LIMITS.search(rule) or re.search("[?？]", str(intended.get("say")))
+    )
     ws = Workspace(frame["workdir"], [{"path": p, "content": c} for p, c in (row.get("final_files") or {}).items()])
-    context, answer = copy.deepcopy(at_step(row)), plain
+    context, answer, did = copy.deepcopy(at_step(row)), plain, None
     for n in range(1, OWN_STEPS + 1):
         step = {"tool": answer["tool_calls"][0].get("name") or "", "args": arguments(answer["tool_calls"][0])}
-        if goes_its_way(step, intended, lesson) or late and not _looks(step):
+        if goes_its_way(step, intended, lesson):
             return None
+        if not did and not _looks(step) and (late or not _reply(intended)):
+            did = copy.deepcopy(context), answer, n - 1
         if await make(reader, context, ws, tools, answer, f"own step {n}"):
             return None
         answer = await act(reader, context, tools)
-        if where_due(answer, intended, lesson):
+        if did and (not answer["tool_calls"] or answer == did[1]):  # it ends its turn, or does the same again
+            return did
+        if where_due(answer, intended, lesson) and not (did and late):
             return context, answer, n
-        if not answer["tool_calls"]:
+        if not answer["tool_calls"] or is_the_step(answer, intended, lesson):
             return None
-    return None
+    return did if late else None

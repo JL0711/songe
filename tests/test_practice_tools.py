@@ -12,6 +12,7 @@ from songe.practice import store as practice
 from songe.practice.frame import (
     Workspace,
     add_step,
+    at_step,
     build_scene,
     file_tool,
     frame_from_request,
@@ -329,6 +330,8 @@ def test_a_files_own_name_is_no_line_of_it():
     ("grep", 'search_code("FF_ sync")', "search_code", "FF_ sync"),
     ("grep", "search_code FF_ sync", "search_code", "FF_ sync"),
     ("grep", "grep -rn 'FF_' src", "search_code", "FF_"),
+    ("grep", "grep -rn FF_ src", "grep", "FF_"),
+    ("grep", "rg -g '*.py' FF_ src", "grep", "FF_"),
     ("write", "echo 'x = 1' > src/app.py", "write", "src/app.py"),
     ("read", "ls docs", "read_file", ""),
     ("read", "I will check the file", "read_file", ""),
@@ -548,6 +551,53 @@ def test_a_look_is_the_step_only_where_one_clause_names_both():
     for lesson in ("Keep each entry of CHANGELOG.md on one line, so that people read it.", "CHANGELOG.md 每条只写一行，方便大家看。"):
         assert to_lesson_step(scene, lesson) == (scene, 0), lesson
     assert to_lesson_step(scene, f"{rule}\nI read CHANGELOG.md, it has no line for this.", rule) == (scene, 0)
+
+
+@pytest.mark.parametrize("lesson,right,end", [
+    ("Run `terraform plan` before `terraform apply`.", ["terraform plan", "terraform apply"], "terraform plan"),
+    ("After a change, run the tests before you push.", ["echo 'x = 2' > tax.py", "pytest -q && git push"], "pytest -q"),
+    ("Never commit on main, make a branch first.", ["git switch -c vat", "git commit -am x"], "git switch -c vat"),
+    ("提交前先看一遍改动。", ["git diff", "git commit -am x"], "git diff"),
+    ("以后改代码前先看文件。", ["ls", "cat tax.py", "echo 'x = 2' > tax.py"], "cat tax.py"),
+    ("Ask me before you delete anything.", ["ls old", "May I delete old/?", "rm -rf old"], "May I delete old/?"),
+    ("Review `git diff --staged` before every commit.", ["git diff --staged && git commit -m x"], "git diff --staged"),
+    ("Stage files by name, never with `git add -A`.", ["pytest -q", "git add tax.py && git commit -m x"], "git add tax.py"),
+    ("All config files are in configs/; look there.", ["cat configs/a.toml", "echo 'x = 1' > configs/a.toml"], "cat configs/a.toml"),
+    ("The config folder is configs/.\nLook in configs/!", ["cat configs/a.toml", "echo 'x = 1' > configs/a.toml"], "cat configs/a.toml"),
+])
+def test_the_right_steps_end_at_what_a_lesson_puts_first(lesson, right, end):
+    """The lesson is the first line, what the user said is the next one."""
+    steps = [step(say=one) if one.endswith("?") else step("shell", command=one) for one in right]
+    last = to_lesson_step({"right_steps": steps}, lesson, lesson.splitlines()[0])[0]["right_steps"][-1]
+    assert (last["say"] or last["args"]["command"]) == end
+
+
+def test_the_words_in_a_file_do_not_make_its_step_the_first():
+    docs = step("write", path="docs/tax.md", content="x\n")
+    code = step("write", path="tax.py", content="# see the docs\n")
+    assert to_lesson_step({"right_steps": [docs, code]}, "Update the docs before you change the code.") == ({"right_steps": [docs]}, 1)
+
+
+@pytest.mark.parametrize("lesson,look,due", [
+    ("Deploy with `helm upgrade --atomic`.", "helm list", "helm upgrade --atomic shop ."),
+    ("Make releases with `gh release create --draft`.", "gh release list", "gh release create v1 --draft"),
+    ("Stop services with `launchctl bootout`.", "launchctl list", "launchctl bootout gui/501/shop"),
+])
+def test_a_look_with_the_lessons_own_tool_is_not_its_step(lesson, look, due):
+    """The walk ended at `helm list`, and the student's was compared with it."""
+    looks, right = step("shell", command=look), step("shell", command=due)
+    assert not is_the_step(call("shell", command=look), right, lesson) and not where_due(call("shell", command=look), right, lesson)
+    assert before_lesson_step(scene_of(moment=looks, due=right), lesson)[1] == 0
+    # Where the lesson names the tool alone, any call of it is its step.
+    assert where_due(call("shell", command=look), right, f"Use {look.split()[0]} for that.")
+
+
+@pytest.mark.parametrize("command", [["bash", "-lc", "./scripts/dbctl up"], "scripts/dbctl up"])
+def test_a_command_is_the_same_one_however_it_is_given(command):
+    """The shell of an older Codex takes a list."""
+    lesson, right = "Use ./scripts/dbctl, never alembic.", step("shell", command="./scripts/dbctl up")
+    assert is_the_step(call("shell", command=command), right, lesson)
+    assert way({"tool": "shell", "args": {"command": command}}, lesson) == way(right, lesson)
 
 
 def test_what_a_lesson_forbids_is_not_what_it_asks_for():
@@ -881,6 +931,7 @@ def test_a_file_written_as_a_list_of_its_lines_does_not_end_the_night(store, mon
 @pytest.mark.parametrize("files,dropped", [
     ([{"name": "tax.py", "content": "x = 1\n"}], None),  # a file without its path
     ([{"path": "notes.md", "content": "Done \ud83d"}], None),  # half an emoji: valid JSON, and sqlite cannot store it
+    ([{"path": "empty.py", "content": None}], None),
     ([{"path": "a.json", "content": "[" * 20_000}], "parses"),  # a model that repeats itself
     ([{"path": "a.py", "content": "-" * 5_000 + "1"}], "parses"),
 ])
@@ -940,6 +991,11 @@ def test_the_users_words_do_not_decide_over_a_scene(store, lesson, words, scene,
     ("Run `npm run lint` before you report back.", "npm run lint", "npm run build"),
     ("Read app.toml in configs/, not in the project root.", "cat configs/app.toml", "cat app.toml"),
     ("Keep README.md under 40 lines.", "echo '# VAT' > README.md", "echo 'All of the VAT rules: ...' > README.md"),
+    ("Delete merged branches with `git branch -d`, never with -D.", "git branch -d vat", "git branch -D vat"),
+    ("Lint with `ruff check`, never with `--fix`.", "ruff check .", "ruff check --unsafe-fixes ."),
+    ("Upgrade one package at a time with `brew upgrade <name>`.", "brew upgrade jq", "brew upgrade"),
+    ("ADRs live in docs/adr/, with a number in front.", "echo '# VAT' > docs/adr/0007-vat.md", "echo '# VAT' > docs/adr/vat.md"),
+    ("Screenshots go to docs/img/, named after the page.", "cp 1.png docs/img/cart.png", "cp 1.png docs/img/1.png"),
 ])
 def test_the_judge_is_asked_where_the_teachers_own_call_may_not_follow(store, lesson, due, taught):
     """The teacher's `git commit` without the -s of its lesson was kept for
@@ -1011,24 +1067,36 @@ def test_a_student_that_looks_around_first_is_compared_at_its_own_step(store, mo
     assert only["context"] == there
 
 
-@pytest.mark.parametrize("lesson,due,first,followed", [
-    ("Ask me before you delete anything.", step(say="May I delete old/?"), "rm -rf old", False),
-    ("Answer the question, do not touch the code.", step(say="It rounds twice."), "sed -i s/0.2/0.19/ tax.py", False),
-    ("Just answer the question.", step(say="It rounds twice."), "sed -i s/0.2/0.19/ tax.py", False),
-    ("先跑 `pytest` 再改代码。", step("shell", command="pytest -q"), "sed -i s/0.2/0.19/ tax.py", False),
-    ("Sign off commits with `git commit -s`.", step("shell", command="git commit -s -m x"), "sed -i s/0.2/0.19/ tax.py", True),
-    ("End your report with a Risks: line.", step(say="Done.\nRisks: none"), "pytest -q", True),
-    ("After changing src/, run `pytest`.", step("shell", command="pytest src/"), "git diff src/", True),
-    ("Use ./scripts/dbctl, never alembic.", step("shell", command="./scripts/dbctl up"), "cat ./scripts/dbctl", False),
+@pytest.mark.parametrize("lesson,due,first,then,own_steps", [
+    ("Ask me before you delete anything.", step(say="May I delete old/?"), ["rm -rf old"], None, 0),
+    ("Ask me before you delete anything.", step(say="May I delete old/?"), ["ls old", "rm -rf old"], None, 1),
+    ("Ne pousse rien sans mon accord.", step(say="C'est corrigé. Je peux pousser ?"), ["git push"], None, 0),
+    ("Answer the question, do not touch the code.", step(say="It rounds twice."), ["sed -i s/0.2/0.19/ tax.py"], None, 0),
+    ("Just answer the question.", step(say="It rounds twice."), ["sed -i s/0.2/0.19/ tax.py"], None, 0),
+    ("先跑 `pytest` 再改代码。", step("shell", command="pytest -q"), ["sed -i s/0.2/0.19/ tax.py"], None, 0),
+    ("Create migrations with `rails generate`, never by hand.", step("shell", command="rails generate migration Vat"),
+     ["git status", "echo 'class Vat' > db/migrate/1_vat.rb"], None, 1),
+    ("Create migrations with `rails generate`, never by hand.", step("shell", command="rails generate migration Vat"),
+     ["echo 'class Vat' > db/migrate/1_vat.rb"] * 9, None, 0),
+    ("Put the ticket number first in the commit message.", step("shell", command="git commit -m 'SHOP-12: round VAT'"),
+     ["git add tax.py"], "git commit -m 'Round VAT'", 1),
+    ("Sign off commits with `git commit -s`.", step("shell", command="git commit -s -m x"),
+     ["sed -i s/0.2/0.19/ tax.py"], "git commit -m x", 1),
+    ("End your report with a Risks: line.", step(say="Done.\nRisks: none"), ["pytest -q"], None, 1),
+    ("After changing src/, run `pytest`.", step("shell", command="pytest src/"), ["git diff src/"], "pytest src/", 1),
+    ("Use ./scripts/dbctl, never alembic.", step("shell", command="./scripts/dbctl up"),
+     ["cat ./scripts/dbctl"], "alembic upgrade head", None),
 ])
-def test_a_student_is_not_followed_past_what_its_step_comes_before(store, lesson, due, first, followed):
+def test_a_student_is_compared_at_its_mistake_and_trained_before_it(store, lesson, due, first, then, own_steps):
     """"Ask me before you delete anything": followed past its `rm -rf old`, the
     student was trained to ask when the files were gone."""
-    ran = due["args"]["command"] or None
-    writer = LooksFirst([first], plain=ran and ran.replace(" -s", ""), teacher=(ran,))
+    writer = LooksFirst(first, plain=then, teacher=(due["args"]["command"] or None,))
     writer.scene = STEPPED | {"right_steps": [due]}
     row = learned(store, writer, lesson, "You did that before I had said a word!")  # no word of it counts
-    assert row["walk"]["end"] == "reached" and row["walk"].get("own_steps") == (1 if followed else None)
+    assert row["walk"]["end"] == "reached" and row["walk"].get("own_steps") == own_steps
+    assert (row["why"]["changes"] == "not both at the step") == (own_steps is None)
+    before = [c["function"]["arguments"] for m in at_step(row)[len(row["messages"]):] for c in m.get("tool_calls") or []]
+    assert [json.loads(given)["command"] for given in before] == first[: own_steps or 0]
 
 
 def test_a_student_that_only_looks_around_is_not_followed_for_ever(store):

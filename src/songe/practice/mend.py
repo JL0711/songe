@@ -37,7 +37,6 @@ ABOUT_A_FILE = re.compile(
     re.I,
 )
 READERS = r"(?:cat|less|more|head|tail|bat|type)"
-SEARCHERS = {"grep", "egrep", "rg", "ag", "ack"}
 
 # The places where a \n belongs to the text: in quotes ("a\nb"), in a regular
 # expression (/\n+/, \r?\n), in a Windows path (C:\Users\nina). Last any other
@@ -105,6 +104,10 @@ def argument(kind, command, name):
     the file that `echo ... > app.js` writes. "" when the command says none."""
     import shlex
 
+    from .walk import LOOKING_FOR
+
+    if kind == "grep" and (found := LOOKING_FOR.match(command)):  # also for a tool that is named grep
+        return found[1].strip("'\"")
     said = as_call(command, name)
     if said:
         return said
@@ -121,8 +124,6 @@ def argument(kind, command, name):
     rest = [word for word in words[1:] if not word.startswith("-")]
     if kind == "read" and words and re.fullmatch(READERS, words[0]):
         return next((word for word in reversed(rest) if not word.isdigit()), "")
-    if kind == "grep" and words and words[0] in SEARCHERS:
-        return rest[0] if rest else ""
     return ""
 
 
@@ -229,7 +230,7 @@ def mended(scene, tools):
     scene = dict(scene)
     if isinstance(scene.get("files"), list):
         scene["files"] = [
-            f | {"content": without_its_name(f["path"], real_lines(f["path"], as_text(f.get("content"), f["path"])))}
+            f | {"content": without_its_name(f["path"], real_lines(f["path"], as_text(f.get("content"), f["path"]) or ""))}
             if isinstance(f, dict) and isinstance(f.get("path"), str) else f
             for f in scene["files"]
         ]
