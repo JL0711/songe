@@ -119,19 +119,20 @@ def cluster_of(store):
 def wanted(store, per_signal):
     """[(signal, variants still to write)] for this learner, oldest first:
     one set of scenes per cluster of signals that teach the same thing (live:
-    six identical corrections wrote up to 18 scenes on one rule)."""
+    six identical corrections wrote up to 18 scenes on one rule).
+
+    The variants that are not written, not as many as there are too few:
+    where the third of eight had failed, the eighth was written again every
+    night, over the one that was there, and the third never."""
     with store.connect() as db:
         have = {}
-        for signal_id, n in db.execute(
-            "SELECT signal_id, COUNT(*) FROM practice WHERE model_id=? GROUP BY signal_id",
-            (store.model_id,),
-        ):
-            have[signal_id] = n
+        for signal_id, row_id in db.execute("SELECT signal_id, id FROM practice WHERE model_id=?", (store.model_id,)):
+            have.setdefault(signal_id, set()).add(row_id)
     out = []
-    for group in clusters(lesson_signals(store), have):
-        s = group[0]
-        written = max(have.get(m["id"], 0) for m in group)
-        missing = [v for v in range(1, per_signal + 1) if v > written]
+    for group in clusters(lesson_signals(store), {signal_id: len(rows) for signal_id, rows in have.items()}):
+        s = group[0]  # of its cluster, the one with the most scenes
+        written = have.get(s["id"], set())
+        missing = [v for v in range(1, per_signal + 1) if f"{s['id']}#v{v}" not in written]
         if missing:
             out.append((s, missing))
     # The user's own rules first: a capped Dream must not leave them out.

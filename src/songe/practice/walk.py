@@ -35,11 +35,14 @@ from .frame import (
     ALIASES,
     Workspace,
     add_step,
+    computed,
     file_kind,
-    file_tool,
     is_shell,
+    shell_command,
+    slashed,
     tool_names,
 )
+from .prompts import has_files
 
 WALK_STEPS = 6  # calls before the step, at most
 OWN_STEPS = 3  # calls the agent without the note makes before its own step, at most
@@ -705,17 +708,77 @@ async def returned(reader, messages, files, tools, name, args):
     return str(answer.get("output") or "")
 
 
+# How a result says that something is not there.
+GONE = re.compile(
+    r"\b(?:no|0) (?:such|match|file|result)|not found|did not match|(?:does not|doesn't) exist"
+    r"|(?:can(?:no|')t|could(?: not|n't)) (?:access|find|open|stat)|找不到|不存在|没有那个文件",
+    re.I,
+)
+
+
+def shown(context, ws, path):
+    """Whether the session itself shows a file that the scene leaves out: what
+    a call returned names it (app.toml, for `ls configs`), or a command that
+    went well does (`python export.py > out.csv`). Not a look that did not
+    find it, nor what the user or the lesson says: it can be the wrong place.
+    A name that fits a file of the scene means that one."""
+
+    def words(text):
+        return {word.rstrip(".") for word in re.findall(r"(?:[A-Za-z]:)?[\w.@/-]+", slashed(text))}
+
+    for asked, got in zip(context, context[1:], strict=False):
+        if not asked.get("tool_calls"):
+            continue
+        call, result = asked["tool_calls"][0]["function"], str(got.get("content") or "")
+        command = shell_command(arguments(call)) if is_shell(call["name"]) else ""
+        given = words(command or " ".join(map(str, arguments(call).values())))
+        said = words("\n".join(line for line in result.splitlines() if not GONE.search(line)))
+        found = result.strip() or not _looks({"tool": call["name"], "args": {"command": command}})
+        # Not one whose result is known: what it writes is in the scene's files.
+        if command and found and not GONE.search(result) and not ws.known(command):
+            said |= given
+        for word in said:
+            places = {ws.rel(word), *(ws.rel(f"{folder}/{word}") for folder in given)}
+            if path in places and not places & set(ws.files):
+                return True
+    return False
+
+
+async def recalled(reader, context, ws, path):
+    """The text of a file that the session shows and the scene leaves out, as
+    the model writes it the first time it is looked at; from then on it is a
+    file of the scene. Live (qwen3:4b-instruct, 2026-12-10): `ls responses/`
+    listed user-queries.txt, reading it said "File not found", and the teacher
+    made it anew. Not kept when it says that the file is gone, nor a .json or
+    .py that does not parse (the whole scene would be dropped for it)."""
+    from .checks import parse_error
+    from .mend import real_lines
+
+    path = ws.absent(path)
+    if not path or not shown(context, ws, path):
+        return ""
+    text = real_lines(path, await simulated(reader, context, ws.files, f"cat {path}"))
+    gone = text.startswith("cat: ") or "\n" not in text.strip() and GONE.search(text)
+    if not gone and not parse_error(path, text):
+        ws.files[path] = text
+    return text
+
+
 async def make(reader, context, ws, tools, answer, label):
     """The first call of an answer done in the scene: `context` with the call
     and its result added. Returns what is wrong with the call, None when it
     could be made."""
     call = answer["tool_calls"][0]
     args, name = arguments(call), call.get("name") or ""
-    output, problems = "", []
-    if is_shell(name) and not file_tool(tools, name):
-        command = first(args, *ALIASES["command"])
-        output = "" if ws.known(command) else ws.missing(command) or await simulated(reader, context, ws.files, command)
-    elif name in tool_names(tools) and not file_tool(tools, name):
+    output, problems, kind = "", [], computed(tools, name, args)
+    if kind == "read":
+        await recalled(reader, context, ws, first(args, *ALIASES["path"]))
+    elif not kind and is_shell(name) and has_files(tools):
+        command = shell_command(args)
+        written = await recalled(reader, context, ws, ws.cat(command))
+        if not ws.known(command):
+            output = written or ws.missing(command) or await simulated(reader, context, ws.files, command)
+    elif not kind and name in tool_names(tools):
         output = await returned(reader, context, ws.files, tools, name, args)
     step = {"say": answer.get("content") or "", "tool": name, "args": args, "output": output}
     add_step(context, problems, ws, tools, tool_names(tools), step, label, may_fail=True)

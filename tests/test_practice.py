@@ -149,6 +149,18 @@ def test_placebo_selection_uses_a_distinct_lesson_when_available():
     assert placebo == expected
 
 
+def test_a_scene_that_was_skipped_is_the_one_written_next(store):
+    """The second of three had failed: the third was written again every
+    night, over the one that was there, and the second never."""
+    _, writer = written(store, per_signal=3)
+    with store.connect() as db:
+        db.execute("DELETE FROM practice WHERE id LIKE '%#v2'")
+    ((_, missing),) = practice.wanted(store, 3)
+    assert missing == [2]
+    asyncio.run(practice.write(store, writer, 3))
+    assert [r["variant"] for r in practice.practice(store)] == [1, 3, 2] and practice.wanted(store, 3) == []
+
+
 def test_scenes_are_written_up_to_the_target_and_go_with_their_signal(store):
     rows, _ = written(store, per_signal=2)
     assert len(rows) == 2 and practice.wanted(store, 2) == []

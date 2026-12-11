@@ -13,9 +13,22 @@ Only the form is changed. Nothing is made up that the scene does not say, and
 a scene that still does not build or parse is dropped as before.
 """
 
+import json
 import re
 
-from .frame import COMPUTED, SHELLS, file_tool, generic_args, local, plain_name
+from .frame import (
+    ALIASES,
+    COMPUTED,
+    SHELLS,
+    Workspace,
+    as_text,
+    computed,
+    generic_args,
+    is_shell,
+    plain_name,
+    shell_command,
+    slashed,
+)
 
 # What a step's output says instead of the file it read ("Error: not found",
 # "Successfully read docs/api.yaml"): it shows no file.
@@ -26,11 +39,26 @@ ABOUT_A_FILE = re.compile(
 READERS = r"(?:cat|less|more|head|tail|bat|type)"
 SEARCHERS = {"grep", "egrep", "rg", "ag", "ack"}
 
+# The places where a \n belongs to the text: in quotes ("a\nb"), in a regular
+# expression (/\n+/, \r?\n), in a Windows path (C:\Users\nina). Last any other
+# escape, which real_lines undoes. Three quotes are passed over: there are
+# lines between them.
+START = r"(?:(?<!\w)|(?<=\\[nrt]))"  # where a word starts, also right after an escaped line break
+ESCAPES = re.compile(
+    r"\"\"\"|'''|```"
+    rf"|{START}[bfruBFRU]{{0,2}}(?P<quote>[\"'`])(?:(?!(?P=quote))[^\\]|\\.)*(?P=quote)(?!\w)"
+    r"|(?<=[(= ])/(?:[^/\\\s]|\\.)+/(?=[gimsuy]*[,;).])|\\r\?\\n"
+    rf"|(?:{START}[A-Za-z]:|(?<![\w.])\.\.?)(?:\\(?![nrt]\b)\.?[\w@-]+){{2,}}(?:\.\w+)*"
+    r"|\\(?P<escaped>[\\\"nrt])"
+)
+
 
 def real_lines(path, text):
     """A text whose line breaks were escaped twice ("def f():\\\\n    return 1",
     one line), with real ones. A text that has line breaks, and a one-line
-    Python or JSON file that parses (print("a\\\\nb")), are left as they are."""
+    Python or JSON file that parses (print("a\\\\nb")), are left as they are,
+    and so is a \\\\n that is no line break (ESCAPES): text.split("\\\\n") became
+    a string that does not end, and `pwd` printed C:\\\\Users and ina\\\\shop."""
     from .checks import parse_error
 
     if not isinstance(text, str) or "\n" in text.strip() or "\\n" not in text:
@@ -38,7 +66,16 @@ def real_lines(path, text):
     if path.endswith((".py", ".json")) and not parse_error(path, text):
         return text
     plain = {"n": "\n", "r": "", "t": "\t"}
-    return re.sub(r"\\([\\\"nrt])", lambda m: plain.get(m[1], m[1]), text)
+
+    def put(m):
+        if m["escaped"]:
+            return plain.get(m["escaped"], m["escaped"])
+        # In a text that was escaped twice, 'a\nb' came as 'a\\nb' (and "a\nb"
+        # as \"a\\nb\", which is no text in quotes).
+        return re.sub(r'\\([\\"])', r"\1", m[0]) if m["quote"] in ("'", "`") else m[0]
+
+    twice = any(m["escaped"] in ("n", '"') for m in ESCAPES.finditer(text))
+    return ESCAPES.sub(put, text) if twice else text
 
 
 def without_its_name(path, text):
@@ -72,9 +109,11 @@ def argument(kind, command, name):
     if said:
         return said
     if kind == "write":
-        found = re.search(r">{1,2}\s*(['\"]?)([\w./@-]+)\1\s*(?:<<.*)?$", command, re.S)
+        found = re.search(r">{1,2}\s*(['\"]?)([\w./\\@-]+)\1\s*(?:<<.*)?$", command, re.S)
         return found.group(2) if found else ""
     first = re.split(r"\|\||&&|[|;<>\n]", command, maxsplit=1)[0]
+    if kind == "read":
+        first = slashed(first)  # shlex takes the \ out of `cat configs\app.toml`
     try:
         words = shlex.split(first)
     except ValueError:
@@ -88,9 +127,27 @@ def argument(kind, command, name):
 
 
 def kind_of(tools, name):
-    """Which file tool a step's tool is: the agent's own (frame.file_tool), or
+    """Which file tool a step's tool is: the agent's own (frame.computed), or
     the generic name of one the agent may lack (read, grep)."""
-    return file_tool(tools, name) or COMPUTED.get(str(name or "").strip().lower())
+    return computed(tools, name) or COMPUTED.get(str(name or "").strip().lower())
+
+
+def spelled(given):
+    """A file tool's or a shell's arguments in the scene's own fields, where
+    they came under the tool's own names (filePath, query, cmd) or as one JSON
+    object in `json`: not every server holds the model to the schema, and such
+    a step was dropped as one that names nothing."""
+    try:
+        inside = json.loads(given["json"]) if isinstance(given.get("json"), str) else given.get("json")
+    except ValueError:
+        inside = None
+    if isinstance(inside, dict):
+        given = inside | {key: value for key, value in given.items() if key != "json"}
+    for name, own in ALIASES.items():
+        said = next((key for key in own if given.get(key) not in (None, "")), None)
+        if said and given.get(name) in (None, ""):
+            given[name] = given.pop(said)
+    return generic_args({"args": given})
 
 
 def argued(step, tools):
@@ -98,6 +155,8 @@ def argued(step, tools):
     if not isinstance(step, dict):
         return step
     kind, given = kind_of(tools, step.get("tool")), generic_args(step)
+    if kind or is_shell(step.get("tool")) or step.get("tool") == "execute":
+        given = spelled(given)
     need = {"read": "path", "write": "path", "grep": "pattern"}.get(kind)
     out = {**step, "args": given}
     if isinstance(step.get("output"), str):
@@ -130,27 +189,35 @@ def nothing(step, tools):
     return plain_name(tool) in map(plain_name, SHELLS) and not (given.get("command") or given.get("code"))
 
 
-def shown_files(steps, tools, known):
+def shown_files(steps, tools, files):
     """{path: content} of the files that the scene's own reads show and its
     list of files leaves out. The writer is told that a read's output is
     computed from the files; a small model writes the file there and nowhere
     else (live: of the 26 right steps that read a file, 11 read one that was
-    only in their own output, such as docs/specs/weather.openapi.yaml)."""
+    only in their own output, such as docs/specs/weather.openapi.yaml).
+
+    None that the scene writes itself before (`echo ... >> .env`, then `cat
+    .env`: the line was in it twice), and none that two `cat` show with
+    another text each (after a `sed -i` both showed the first one): those
+    stay as the scene has them. A read tool needs the file."""
     from .checks import parse_error
 
-    found, written = {}, set()
+    ws, looks, needed = Workspace("", files), {}, set()
     for step in steps:
         kind, args = kind_of(tools, step.get("tool")), generic_args(step)
-        path = local(str(args.get("path") or "").strip())
-        if not kind and (said := re.fullmatch(r"\s*cat (\S+)\s*", str(args.get("command") or ""))):
-            kind, path = "read", local(said.group(1))
+        command = "" if kind else shell_command(args)
+        path = slashed(args.get("path") if kind == "read" else ws.cat(command))
         if kind == "write":
-            written.add(path)
-        text = str(step.get("output") or "")
-        if kind != "read" or not path or path.endswith("/") or path in written or path in known or path in found:
-            continue
-        if text.strip() and not ABOUT_A_FILE.match(text) and not parse_error(path, text):
-            found[path] = text
+            ws.write(args)
+        ws.shell(command, "")  # what the command writes
+        if path and not path.endswith("/") and ws.rel(path) not in ws.files:
+            looks.setdefault(ws.rel(path), []).append(as_text(step.get("output")) or "")
+            needed |= {ws.rel(path)} if kind else set()
+    found = {}
+    for path, texts in looks.items():
+        shown = [t for t in texts if t.strip() and not ABOUT_A_FILE.match(t) and not parse_error(path, t)]
+        if shown and (path in needed or len({t.strip() for t in texts} - {""}) == 1):
+            found[path] = shown[0]
     return found
 
 
@@ -162,7 +229,7 @@ def mended(scene, tools):
     scene = dict(scene)
     if isinstance(scene.get("files"), list):
         scene["files"] = [
-            f | {"content": without_its_name(f["path"], real_lines(f["path"], f.get("content")))}
+            f | {"content": without_its_name(f["path"], real_lines(f["path"], as_text(f.get("content"), f["path"])))}
             if isinstance(f, dict) and isinstance(f.get("path"), str) else f
             for f in scene["files"]
         ]
@@ -177,13 +244,16 @@ def mended(scene, tools):
         steps = [step for step in steps if not nothing(step, tools)]
         if isinstance(moment, dict) and moment.get("kind") == "tool_result" and steps:
             last = moment.get("step") or {}
-            if same_call(steps[-1], last):  # the moment's call, written before it as well
+            said = [(as_text(one.get("output")) or "").strip() for one in (steps[-1], last)]
+            # The moment's call, written before it as well; not one that was made
+            # again and returned something else (a server that is up by then).
+            if same_call(steps[-1], last) and (kind_of(tools, last.get("tool")) or said[0] in ("", said[1])):
                 steps = steps[:-1]
         scene["steps"] = steps
     files = scene.get("files")
     if isinstance(files, list):
         parts = [*(scene.get("steps") or []), (moment or {}).get("step") or {}, *(scene.get("right_steps") or [])]
-        known = {local(f["path"].strip()) for f in files if isinstance(f, dict) and isinstance(f.get("path"), str)}
+        known = [f for f in files if isinstance(f, dict) and isinstance(f.get("path"), str)]
         shown = shown_files([p for p in parts if isinstance(p, dict)], tools, known)
         scene["files"] = files + [{"path": path, "content": text} for path, text in shown.items()]
     return scene

@@ -14,6 +14,7 @@ from songe.practice.frame import (
     add_step,
     build_scene,
     file_tool,
+    frame_from_request,
     tool_names,
     translate,
 )
@@ -23,6 +24,7 @@ from songe.practice.walk import (
     before_lesson_step,
     deed,
     is_the_step,
+    make,
     off_its_lesson,
     to_lesson_step,
     walk,
@@ -32,6 +34,7 @@ from songe.practice.walk import (
 from tests.test_practice import corrected_twice
 from tests.test_practice_multistep import STEPPED, Acting, acted
 from tests.test_reading import args
+from tests.test_responses import CODEX
 
 
 def tool(name, *required, optional=()):
@@ -48,6 +51,11 @@ FILES = [{"path": "configs/app.toml", "content": "port = 80\n"},
 
 def step(tool="", output="", say="", **given):
     return {"say": say, "tool": tool, "args": args(**given), "output": output}
+
+
+def raw(tool, output="", **given):
+    """A step with arguments of the tool's own names, or of any type."""
+    return {"say": "", "tool": tool, "args": given, "output": output}
 
 
 def call(name, **arguments):
@@ -147,6 +155,134 @@ def test_a_shell_adds_to_a_file_and_anything_else_is_the_scenes_own_text():
     assert ws.missing("cat configs/app.toml") == ws.missing("ls") == ""
 
 
+def test_an_argument_that_is_no_text_is_taken_as_one():
+    """A search for the number 404, package.json with an object as its
+    content, notes.md as a list of its lines: each raised, and three such
+    scenes in a row ended the night."""
+    tools = [*OWN, tool("write_file", "path", "content"), tool("edit_file", "path", "old_string", "new_string")]
+    files = [{"path": "app.toml", "content": "port = 80\n"}, {"path": "package.json", "content": {"name": "shop"}}]
+    out, problems, ws = done(
+        tools, raw("search_code", query=80), raw("edit_file", path="app.toml", old_string=80, new_string=8080),
+        raw("run_command", command=["bash", "-lc", "cat app.toml"]), raw("write_file", path="a.json", content=["1"]),
+        raw("read_file", path="package.json"), step("shell", output=404, command="curl x"),
+        raw("write_file", path="notes.md", content=["one", "two"]), files=files)
+    assert problems == [] and json.loads(ws.files["a.json"]) == ["1"] and ws.files["notes.md"] == "one\ntwo"
+    assert out[0] == "app.toml:1:port = 80" and out[2] == "port = 8080\n"
+    assert json.loads(out[4]) == {"name": "shop"} and out[5] == "404"
+
+
+@pytest.mark.parametrize("tools,name,found", [
+    (OWN, "search_code", True),
+    ([tool("grep_search", "query")], "grep_search", True),
+    ([*OWN, tool("mcp__files__search_files", "pattern"), tool("mcp__files__read_file", "path")], "mcp__files__search_files", True),
+    ([*OWN, tool("mcp__github__search_code", "query")], "mcp__github__search_code", False),
+    ([tool("search_code", "query"), tool("search_issues", "query")], "search_code", False),
+    ([tool("file_search", "query"), tool("web_search", "query")], "file_search", False),
+    ([tool("execute_bash", "command"), tool("finish", "message")], "execute_bash", False),
+])
+def test_a_service_s_search_returns_what_its_writer_says(tools, name, found):
+    """GitHub's search_code and a chat client's file_search said that nothing
+    was found, and the answer after it named page 2 of a document."""
+    from songe.practice.prompts import tools_section
+
+    out, problems, _ = done(tools, step(name, "refunds.pdf, page 2", pattern="retries", command="ls"))
+    assert problems == [] and out == ["src/flags.py:2:retries = 3" if found else "refunds.pdf, page 2"]
+    # What is computed is what the writer is told of.
+    assert not found or "no file or shell tools" not in tools_section(tools, tools)
+
+
+@pytest.mark.parametrize("name,types,called", [
+    ("read_file", {"filepath": "string"}, {"filepath": "configs/app.toml"}),  # Continue
+    ("execute_command", {"command": "string", "requires_approval": "boolean"}, {"command": "ls", "requires_approval": False}),  # Cline
+    ("execute_command", {"command": "string", "cwd": ["string", "null"]}, {"command": "ls", "cwd": "."}),  # Roo Code
+    ("bash", {"command": "string", "description": "string", "timeout": "number"},
+     {"command": "ls", "description": "Look around.", "timeout": 0}),  # opencode
+    ("terminal", {"command": "string", "mode": {"type": "string", "enum": ["sync", "async"]}}, {"command": "ls", "mode": "sync"}),
+    ("shell", {"command": "array"}, {"command": ["bash", "-lc", "ls"]}),  # Codex before exec_command
+    ("grep_search", {"query": "string", "isRegexp": "boolean"}, {"query": "port", "isRegexp": False}),  # VS Code
+])
+def test_a_step_has_all_that_the_agents_tool_requires(name, types, called):
+    """A scene has no field for Cline's requires_approval: not one scene of
+    such an agent was built."""
+    own = tool(name, *types)
+    for key, kind in types.items():
+        own["function"]["parameters"]["properties"][key] = kind if isinstance(kind, dict) else {"type": kind}
+    messages, problems = [], []
+    one = step(name, say="Look around.", path="configs/app.toml", pattern="port", command="ls")
+    add_step(messages, problems, Workspace("/w/shop", FILES), [own], {name}, one, "step 1")
+    assert problems == [] and json.loads(messages[0]["tool_calls"][0]["function"]["arguments"]) == called
+    assert messages[1]["content"] in ("port = 80\n", "configs\nsrc", "configs/app.toml:1:port = 80")
+
+
+def test_codexs_shell_is_a_shell():
+    """Its exec_command was none: `git status` was taken for the commit that
+    was due, and a scene with the generic names did not build."""
+    from songe.responses import to_chat
+
+    tools = to_chat(CODEX)[0]["tools"]
+    out, problems, _ = done(tools, step("read", path="configs/app.toml"), step("shell", "2 passed", command="pytest -q"))
+    assert problems == [] and out == ["port = 80\n", "2 passed"]
+    commit = step("exec_command", command="git commit -m 'fix: x'")
+    assert is_the_step(call("exec_command", cmd="git commit -am 'fix: round VAT'"), commit)
+    assert not is_the_step(call("exec_command", cmd="git status --short"), commit)
+    # It lists nothing as required; without a command it is no call.
+    assert done(tools, step("exec_command"))[1] == ["step 1: exec_command is missing required argument 'cmd'"]
+
+
+@pytest.mark.parametrize("name,given,found", [
+    ("Grep", {"pattern": "ff_sync"}, "src/flags.py:1:FF_SYNC = True"),  # as with -i
+    ("Grep", {"pattern": "*.toml"}, "configs/app.toml"),
+    ("Glob", {"pattern": "**/*.{toml,yaml}"}, "configs/app.toml"),
+    ("Glob", {"pattern": "/w/shop/src/**/*.py"}, "src/flags.py"),
+    ("Glob", {"pattern": "*.toml", "path": "src"}, "No files found."),
+    ("glob", {"pattern": "**/*.{toml,yaml}"}, "/w/shop/configs/app.toml"),
+])
+def test_a_search_finds_what_is_there(name, given, found):
+    """**/*.{ts,tsx} and a pattern with a full path found no file at all."""
+    tools = [tool("Grep", "pattern"), tool("Glob", "pattern", optional=("path",)), tool("glob", "pattern")]
+    assert done(tools, raw(name, **given))[:2] == ([found], [])
+
+
+def test_a_search_in_the_shell_is_for_the_text_as_it_is():
+    """pi has no search tool: its `grep -rn 'def main('` said "Invalid regular
+    expression", where grep finds the line."""
+    files = [{"path": "app.py", "content": "def main():\n    pass\n"}]
+    assert done([tool("bash", "command")], step("grep", pattern="def main("), files=files)[0] == ["app.py:1:def main():"]
+
+
+@pytest.mark.parametrize("name", ["patch", "search_replace", "single_find_and_replace"])
+def test_any_agents_edit_changes_the_file(name):
+    """The result said that the edit was made, and the next read showed the
+    old text. A whole patch is left to who writes the result."""
+    tools = [*OWN, tool(name, optional=("path", "old_string", "new_string", "patch"))]
+    out, problems, _ = done(tools, raw(name, path="configs/app.toml", old_string="80", new_string="81"),
+                            raw(name, "Patched 2 files.", patch="*** Begin Patch"), step("read_file", path="configs/app.toml"))
+    assert problems == [] and out[1:] == ["Patched 2 files.", "port = 81\n"]
+
+
+def test_a_path_with_backslashes_is_found():
+    """Windows: read_file said "File not found" of configs\\app.toml."""
+    tools = [*OWN, tool("grep_search", "query", "path")]
+    out, problems, _ = done(tools, step("read_file", path="configs\\app.toml"), raw("grep_search", query="port", path=".\\configs"))
+    assert problems == [] and out == ["port = 80\n", "configs/app.toml:1:port = 80"]
+    system = {"role": "system", "content": "Working directory: C:\\work\\shop"}
+    frame = frame_from_request({"messages": [system], "tools": tools}, "demo")
+    assert frame["workdir"] == "C:/work/demo"  # it was ./demo
+    assert Workspace(frame["workdir"], FILES).rel("C:\\work\\demo\\configs\\app.toml") == "configs/app.toml"
+
+
+@pytest.mark.parametrize("command,changed", [
+    ("cd configs && echo 'port = 81' > app.toml", {"configs/app.toml": "port = 81\n"}),
+    ("cat > a.py <<'EOF'\nA = 1\nEOF\ncat > b.py <<'EOF'\nB = 2\nEOF", {}),
+])
+def test_a_shell_writes_where_and_what_it_says(command, changed):
+    """`cd configs && echo ... > app.toml` made an app.toml beside configs/,
+    and two files written by one command were one with both in it."""
+    _, problems, ws = done(OWN, step("run_command", command=command))
+    assert problems == [] and ws.files == {f["path"]: f["content"] for f in FILES} | changed
+    assert done(OWN, step("run_command", command="cd configs && ls"))[0] == ["app.toml"]
+
+
 # --- the form of a scene ---
 
 
@@ -155,6 +291,27 @@ def test_line_breaks_escaped_twice_become_real_ones():
     assert real_lines("a.json", '{\\n  \\"a\\": 1\\n}') == '{\n  "a": 1\n}'
     for path, text in (("a.py", 'print("a\\nb")'), ("a.json", '{"a": "x\\ny"}'), ("a.md", "one\n\\n is a line break")):
         assert real_lines(path, text) == text
+
+
+@pytest.mark.parametrize("path,text", [
+    ("lines.js", 'module.exports = (text) => text.split("\\n");'),
+    ("csv.ts", "export const rows = (text: string) => text.split(/\\r?\\n/);"),
+    (".env", 'KEY="-----BEGIN KEY-----\\nMIIE\\n-----END KEY-----"'),
+    ("", '{"subject": "Invoice \\"June\\"", "body": "Hi,\\n\\nit is wrong."}'),  # what a mail tool returned
+    ("", "C:\\Users\\nina\\shop"),
+    ("", ".\\tests\\new_api"),
+])
+def test_a_line_break_that_belongs_to_the_text_stays(path, text):
+    """text.split("\\n") became a string that does not end, and a mail no JSON."""
+    assert real_lines(path, text) == text
+
+
+def test_the_line_breaks_of_a_text_are_told_apart():
+    """What was escaped twice is put right around a string with \\n in it,
+    after a path, and in a docstring."""
+    assert real_lines("a.js", "const nl = '\\\\n';\\nmodule.exports = nl;") == "const nl = '\\n';\nmodule.exports = nl;"
+    assert real_lines("", "C:\\Users\\nina\\app.toml\\nDone") == "C:\\Users\\nina\\app.toml\nDone"
+    assert real_lines("a.py", '"""Rounds.\\n\\nTo cents."""\\nx = 1') == '"""Rounds.\n\nTo cents."""\nx = 1'
 
 
 def test_a_files_own_name_is_no_line_of_it():
@@ -168,6 +325,7 @@ def test_a_files_own_name_is_no_line_of_it():
     ("read", "cat docs/api.yaml", "read_file", "docs/api.yaml"),
     ("read", "head -n 20 docs/api.yaml | grep x", "read_file", "docs/api.yaml"),
     ("read", "read_file('docs/api.yaml')", "read_file", "docs/api.yaml"),
+    ("read", "type configs\\app.toml", "read_file", "configs/app.toml"),
     ("grep", 'search_code("FF_ sync")', "search_code", "FF_ sync"),
     ("grep", "search_code FF_ sync", "search_code", "FF_ sync"),
     ("grep", "grep -rn 'FF_' src", "search_code", "FF_"),
@@ -213,6 +371,44 @@ def test_a_file_is_not_made_up_from_what_a_read_says_about_it():
     # What an earlier step of the scene writes is no file of its start.
     wrote = step("write", path="docs/api.yaml", content="openapi: 3.1.0\n")
     assert files("openapi: 3.1.0\n", before=[wrote]) == []
+
+
+def test_a_file_that_changes_in_the_scene_is_shown_as_it_was_written():
+    """`cat app.yaml`, `sed -i`, `cat app.yaml` showed the first text twice,
+    and what `echo ... >> .env` adds stood in .env twice."""
+    def files(*steps):
+        return mended(scene_of(*steps, moment=step("run_command", command="pwd"), due=step()), OWN)["files"]
+
+    def cat(path, output):
+        return step("run_command", output, command=f"cat {path}")
+
+    edited = step("run_command", command="sed -i 's/80/81/' app.yaml")
+    assert files(cat("app.yaml", "port: 80"), edited, cat("app.yaml", "port: 81")) == []
+    assert files(step("run_command", command="echo 'DEBUG=1' >> .env"), cat(".env", "PORT=80\nDEBUG=1")) == []
+    assert files(cat("app.yaml", "port: 80"), cat("app.yaml", "port: 80")) == [{"path": "app.yaml", "content": "port: 80"}]
+
+
+def test_a_call_made_again_stays_when_it_returned_something_else():
+    """A health check that said "starting" and then "ok" lost the first."""
+    def left(*outputs):
+        first, again = (step("run_command", output, command="curl -s :80/health") for output in outputs)
+        return mended(scene_of(first, moment=again, due=step()), OWN)["steps"]
+
+    assert [s["output"] for s in left("starting", "ok")] == ["starting"]
+    assert left("ok", "ok") == left("", "ok") == []
+
+
+@pytest.mark.parametrize("tools,name,given,args", [
+    ([tool("read", "filePath")], "read", {"filePath": "configs/app.toml"}, {"path": "configs/app.toml"}),
+    (OWN, "search_code", {"query": "FF_"}, {"pattern": "FF_"}),
+    (OWN, "run_command", {"json": '{"command": "ls src"}'}, {"command": "ls src"}),
+    ([tool("exec_command", "cmd")], "exec_command", {"cmd": "ls src"}, {"command": "ls src"}),
+])
+def test_a_step_with_the_tools_own_argument_names_is_kept(tools, name, given, args):
+    """A server that does not hold the model to the schema: such a step was
+    dropped as one that names nothing."""
+    scene = mended(scene_of(raw(name, "x", **given), moment=step("run_command", command="pwd"), due=step()), tools)
+    assert [s["args"] for s in scene["steps"]] == [args]
 
 
 def test_a_chat_scene_and_parts_of_another_kind_are_left_alone():
@@ -373,6 +569,77 @@ def test_a_walk_sees_what_its_reads_and_searches_return():
     assert [m["content"] for m in contexts[-1] if m["role"] == "tool"] == [
         "configs/app.toml:1:port = 80", "cat: settings.yaml: No such file or directory"]
     assert reader.prompts == []  # all of it computed
+
+
+def made(*calls, before=(), tools=OWN, files=FILES, printed="from the model"):
+    """(what each call of a walk returned after the steps `before` it, what
+    the model was asked, the workspace)."""
+    reader, ws = Walker(printed=printed), Workspace("/w/shop", files)
+    context = [{"role": "user", "content": "What does docs/api.md say?"}]
+    for one in before:
+        add_step(context, [], ws, tools, tool_names(tools), one, "step", may_fail=True)
+    start = len(context)
+    for one in calls:
+        assert asyncio.run(make(reader, context, ws, tools, one, "walk")) is None
+    return [m["content"] for m in context[start:] if m["role"] == "tool"], reader.prompts, ws
+
+
+@pytest.mark.parametrize("given,returned", [
+    ({"command": "cat settings.yaml"}, "cat: settings.yaml: No such file or directory"),
+    ({"command": "cat configs"}, "cat: configs: Is a directory"),
+    ({"command": "cd configs && cat app.toml"}, "port = 80\n"),
+    ({"command": "cat app.toml", "workdir": "/w/shop/configs"}, "port = 80\n"),
+    ({"command": "cd docs && cat index.md"}, "from the model"),
+    ({"command": "cat /etc/hosts"}, "from the model"),
+    ({"command": "cat ~/.npmrc"}, "from the model"),
+    ({"command": "cat ../shared/app.toml"}, "from the model"),
+])
+def test_a_cat_says_no_such_file_only_where_that_is_known(given, returned):
+    """`cd configs && cat app.toml` and `cat /etc/hosts` looked in the
+    project's own folder: "No such file or directory"."""
+    out, asked, _ = made(call("bash", **given), tools=[tool("bash", "command", optional=("workdir",))])
+    assert out == [returned] and len(asked) == (returned == "from the model")
+
+
+def test_a_file_that_the_session_shows_is_written_once_and_then_stays():
+    """Live (qwen3:4b-instruct, 2026-12-10): the lead-up's `ls responses/`
+    listed user-queries.txt, and reading it said "File not found"."""
+    look, read = call("run_command", command="cat responses/user.txt"), call("read_file", path="responses/user.txt")
+    listing = step("run_command", "default.txt  user.txt", command="ls responses/")
+    for calls in ((read, look, read), (look, read)):
+        out, asked, ws = made(*calls, before=[listing], printed="Hi!\\nHow are you?")
+        assert out == ["Hi!\nHow are you?"] * len(calls) and len(asked) == 1 and "ls responses/" in asked[0]
+        assert ws.files["responses/user.txt"] == out[0]
+    # A file that a command made; a .json that does not parse is no file to keep.
+    export = step("run_command", command="python export.py > out.json")
+    out, _, ws = made(call("run_command", command="cat out.json"), before=[export])
+    assert out == ["from the model"] and "out.json" not in ws.files
+
+
+@pytest.mark.parametrize("before", [
+    step("run_command", "cat: docs/api.md: No such file or directory", command="cat docs/api.md"),
+    step("read_file", path="docs/api.md"),
+    step("run_command", "api.md", command="ls archive"),  # another folder's
+    step("run_command", command="echo 'see docs/api.md' > notes.md"),
+])
+def test_a_file_that_no_result_shows_is_not_there(before):
+    """What the user or a look that failed names can be the wrong place, which
+    is what many a lesson is about."""
+    out, asked, _ = made(call("read_file", path="docs/api.md"), before=[before])
+    assert out == ["File not found: /w/shop/docs/api.md"] and asked == []
+
+
+@pytest.mark.parametrize("value", [404, True, ["bash", 1], {"name": "shop"}])
+def test_no_type_of_an_argument_ends_a_scene(value):
+    """Whatever a small model gives for a path, a text or a command, the scene
+    is built and walked."""
+    tools = [*OWN, tool("write", "path", "content"), tool("edit", "path", "oldString", "newString"), tool("glob", "pattern")]
+    for own in tools:
+        name, given = own["function"]["name"], dict.fromkeys(own["function"]["parameters"]["properties"], value)
+        one = raw(name, value, **given)
+        scene = mended(scene_of(one, moment=one, due=one) | {"files": [{"path": "a.txt", "content": value}]}, tools)
+        build_scene(scene, {"system": "", "tools": tools, "workdir": "/w/shop"})
+        assert len(made(call(name, **given), tools=tools, files=scene["files"])[0]) == 1
 
 
 def test_any_other_tool_of_the_agent_returns_what_the_model_writes():

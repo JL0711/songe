@@ -207,8 +207,7 @@ def tools_section(request_tools, tools):
     scene can use, or, for a client that sends none, that there are none."""
     if not request_tools:
         return NO_TOOLS
-    names = {str(t.get("function", {}).get("name", "")).lower() for t in request_tools}
-    if not names & FILE_TOOLS:
+    if not has_files(request_tools):
         # A mail or calendar agent: its scenes called read and shell, which
         # it lacks, and did not build (persona run: 19 of 21 scenes).
         return ("The agent has no file or shell tools: every step calls one of these, its arguments"
@@ -219,9 +218,17 @@ def tools_section(request_tools, tools):
 # Names of file and shell tools a scene's generic steps map to (frame.py).
 FILE_TOOLS = {
     "read", "grep", "glob", "write", "edit", "shell", "execute", "bash", "terminal", "view",
-    "read_file", "write_file", "create_file", "run_shell_command", "run_command", "execute_command",
+    "read_file", "write_file", "create_file", "grep_search", "run_shell_command", "run_command", "execute_command",
+    "exec_command", "shell_command",
 }
 
+
+def has_files(request_tools):
+    """Whether an agent has file or shell tools. Asked here for what its
+    scenes' writer is told, and in frame.computed for what its tools return:
+    told that it writes every result itself, a writer wrote what GitHub's
+    search_code found, and the scene showed "No matches found." instead."""
+    return bool({str(t.get("function", {}).get("name", "")).lower() for t in request_tools or []} & FILE_TOOLS)
 
 
 def scene_schema(request_tools, tools):
@@ -229,8 +236,7 @@ def scene_schema(request_tools, tools):
     tools used by the scene template. Keep those aliases for file agents,
     where frame translates them to the agent's names (read to Read, etc.).
     """
-    names = {str(t.get("function", {}).get("name", "")).lower() for t in request_tools or []}
-    if not request_tools or names & FILE_TOOLS:
+    if not request_tools or has_files(request_tools):
         return DREAM_SCHEMA
     schema = copy.deepcopy(DREAM_SCHEMA)
     allowed = sorted({""} | {name for t in tools
