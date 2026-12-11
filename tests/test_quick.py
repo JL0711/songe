@@ -692,6 +692,10 @@ def test_status_says_it_is_reading_not_waiting_for_a_deep_dream(config, store):
     out = activity(config, store, scheduler, None, [], live=True)
     assert out["now"] == "reading your conversations · 19 of 51"
     assert out["next"].startswith("then the preferences in the prompt update · a Deep Dream after")
+    # Practice is written in the same go, for longer than the reading took.
+    scheduler.reading_activity["m"] |= {"kind": "deep", "done": 51, "stage": "practice"}
+    out = activity(config, store, scheduler, None, [], live=True)
+    assert out["now"] == "writing practice from what it read" and out["next"] == "then the Deep Dream trains on it"
 
 
 def test_a_rule_about_scripts_replays_the_script_written_not_a_later_edit():

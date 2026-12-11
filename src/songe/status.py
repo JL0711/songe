@@ -596,6 +596,10 @@ def activity(config, store, scheduler, training, models, *, live, ready=None):
             "" if reading.get("kind") == "quick"
             else f" · a Deep Dream after {duration(config.deep_quiet_seconds)} of quiet"
         )
+        if reading.get("stage") == "practice":
+            # Written right after the reading, and for longer (live: "reading
+            # your conversations · 60 of 60" for half an hour).
+            now, next_text = "writing practice from what it read", "then the Deep Dream trains on it"
     scoped_target = store.scoped(target["id"]) if target else None
     held = scoped_target and (scoped_target.get("memory_wait") or (
         scoped_target.get("fit_wait") and store.get("requested_sleep"))) and not scoped_target.get("dream_stopped")
