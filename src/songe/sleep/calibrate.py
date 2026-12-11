@@ -610,7 +610,14 @@ def _measure(config, root, lengths):
     from ..memory import TrainingPlatform, admit
     from ..platform import Rooted, current
     from ..schedule import probe
-    from .calibration_state import measure_pool, policy_key, still_held
+    from .calibration_state import (
+        bounded,
+        bracket,
+        can_train,
+        measure_pool,
+        policy_key,
+        still_held,
+    )
     from .fuse import candidate_kind, evaluation_model, export_candidate
     from .measurement import Meter
     from .prompts import paired_prompts
@@ -660,22 +667,15 @@ def _measure(config, root, lengths):
     ):
         saved, rows, failures = {}, [], []
     smallest = saved.get("minimum_sequence")
-    if smallest and not rows and held(saved, "sequence"):
-        # With nothing measured yet, the sizes left to probe below a held one
-        # depend only on the smallest prompt this tokenizer allows (saved by
-        # the last run), not on the pool's target. When none is left, loading
-        # the model (8 GB for a 4B in bf16) only finds that out: live, 6 of 22
-        # such loads on a 24 GB Mac were stopped by the memory guard, 3 at
-        # critical pressure.
-        left = probe_sizes(
-            policy,
-            smallest,
-            lengths,
-            smallest,
-            rows,
-            failures + held(saved, "sequence"),
-        )
-        if next(left, None) is None:
+    holding = held(saved, "sequence")
+    if smallest and holding and not can_train(policy, {"rows": rows}):
+        # With nothing measured yet that can train, the sizes left to probe
+        # below a held one depend only on the smallest prompt this tokenizer
+        # allows (saved by the last run), not on the pool's target. When none
+        # is left (bounded), loading the model (8 GB for a 4B in bf16) only
+        # finds that out: live, 6 of 22 such loads on a 24 GB Mac were stopped
+        # by the memory guard, 3 at critical pressure.
+        if bounded(policy, saved, *bracket(policy, rows, failures + holding)):
             raise waiting_for_held(saved, baseline, margin)
     stopped = saved.get("load_stopped_bytes")
     recent = 0 <= time.time() - saved.get("load_stopped_at", 0) < LOAD_STOP_SECONDS

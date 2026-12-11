@@ -233,18 +233,13 @@ def memory_freed(store, config=None):
     # A held size records where its probe was stopped, on the way up: the
     # real need is higher. Retry each at most twice, and only with room to
     # spare; otherwise measuring would loop and training would never start.
-    # Where no size measured can train, nothing starts without this one: then
-    # it is tried whenever what it took is free, as _measure tries it.
-    waiting = config is not None and not can_train(config, saved)
-    held = [
-        h for h in saved.get("held", []) if waiting or tries.get(held_key(h), 0) < 3
-    ]
+    held = [h for h in saved.get("held", []) if tries.get(held_key(h), 0) < 3]
     card = [h for h in held if h.get("card_free_bytes")]
     if card and config is not None and card_freed(config, card):
         return True
     needed = min(
         (
-            int(h["needed_bytes"] * (1 if waiting else 1.25))
+            int(h["needed_bytes"] * 1.25)
             for h in held
             if not h.get("card_free_bytes")
         ),
@@ -503,7 +498,13 @@ def progress(config, saved, target, pool):
     teacher_done = (
         measured_teacher >= teacher_target or teacher_stopped
     ) and not teacher_wanted(saved)
-    sequence_done = coverage(config, rows, target) or sequence_held
+    # A held size ends measuring only where a smaller one can train. Until then
+    # it is a wait for that size's memory (calibrate._measure), as before the
+    # first measurement: marked done here, nothing trained at any ordinary
+    # amount of free memory, and a pressed Dream ended "Waiting for memory".
+    sequence_done = coverage(config, rows, target) or (
+        sequence_held and can_train(config, saved)
+    )
     # A teacher length asked for (teacher_wanted) is measured even when the
     # window reached its memory limit; otherwise it would be asked forever.
     complete = (sequence_done and teacher_done) or (

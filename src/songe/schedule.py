@@ -2994,15 +2994,17 @@ class ModelScheduler(Scheduler):
         # response token), measuring was marked done, nothing could train at
         # any free memory, and the Dream waited for memory every 5 s for over
         # an hour (#333). Then it is a memory wait: retried, measured again.
-        # So is a load that was not started, for what the last one took: no
-        # probe found an edge, and the tries were used up in seconds.
+        # So is a try that only waited, before it loaded anything, once
+        # measuring is done: it reached no edge (as in note_memory_hold), and
+        # three of them in two minutes ended the Dream with a wrong note.
         calibration = learner.get("calibration") or {}
+        done = (calibration.get("progress") or {}).get("complete", True)
         reason = (learner.get("last_memory_stop") or {}).get("stop_reason") or {}
         rule, predicted = reason.get("rule"), reason.get("prediction") or {}
         measured = (
             memory_stop
             and calibrating
-            and rule != "admission_prediction"
+            and not (rule == "admission_prediction" and done)
             and any(r.get("sequence") for r in calibration.get("rows", []))
             and can_train(self.config_for(model), calibration)
         )

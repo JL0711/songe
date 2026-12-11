@@ -2,6 +2,7 @@
 conversations, and measures the drift set. No models, accelerators or servers."""
 
 import json
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -1327,6 +1328,41 @@ def test_a_pressed_deep_dream_held_back_by_a_full_card_says_so(store):
     assert "the graphics card had no room left" in memory_hold(learner)
 
 
+@pytest.mark.parametrize("done", [True, False])
+def test_a_pressed_dream_waits_for_the_memory_to_measure_unless_smaller_sizes_fit(store, done):
+    """A try that only waited, before it loaded anything, was taken for the
+    edge of what fits: three of them in two minutes ended the Dream with "it
+    measured the most this machine can train", of a model that trains. Once
+    measuring is done it is a wait; while longer chats are half measured it
+    ends the measuring, and training follows at the sizes that fit."""
+    from songe.config import Config
+    from songe.schedule import ModelScheduler
+
+    learner = store.scoped("m")
+    fake = SimpleNamespace(installation_store=store, store=learner, config_for=lambda m: Config())
+    learner.set("calibration", {"rows": [{"sequence": 1024, "response_tokens": Config().response_tokens}],
+                                "progress": {"complete": done, "completion_reason": "coverage" if done else "partial"}})
+    learner.set("last_memory_stop", {"available": 9.5e9, "total": 24e9, "stop_reason": {"rule": "admission_prediction"}})
+    learner.set("last_memory_baseline", {"available": 9.5e9, "total": 24e9})
+    launch = {"model": "m", "requested": True, "nights": 0, "at": time.time() - 1}
+
+    def ended():
+        ModelScheduler.carry_on(fake, "m", launch, calibrating=True, failed=True, interrupted=False,
+                                stopped_by=None, memory_stop=True)
+
+    ended()
+    if not done:
+        assert learner.get("calibration")["progress"]["complete"] is True
+        assert learner.get("memory_wait") is None and store.get("requested_sleep") is True
+        return
+    for n in (1, 2):
+        wait = learner.get("memory_wait")
+        assert wait["try"] == n and wait["retry_after"] - time.time() > 50 * n
+        assert learner.get("dream_capacity_edges") is None
+        ended()
+    assert learner.get("dream_stopped")["detail"] == "Waiting for memory"
+
+
 def test_measuring_that_reaches_the_machine_s_edge_is_not_a_memory_strike(store):
     """Live (24 GB Mac, 12 GB free): 256 and 512 tokens fit, the 1024 probe hit
     the reserve; it was counted as "close some apps · try 1 of 3"."""
@@ -1346,16 +1382,6 @@ def test_measuring_that_reaches_the_machine_s_edge_is_not_a_memory_strike(store)
                             stopped_by="memory guard", memory_stop=True)
     assert learner.get("memory_wait") is None and learner.get("dream_capacity_edges") == 1
     assert store.get("requested_sleep") is True  # training follows
-    # A load not started, for what the last one took, found no edge: it waits
-    # (the tries were used up in seconds, two minutes after the press).
-    learner.set("dream_capacity_edges", None)
-    learner.set("last_memory_stop", {"available": 9.5e9, "total": 24 * 2**30,
-                                     "stop_reason": {"rule": "admission_prediction"}})
-    ModelScheduler.carry_on(fake, "m", launch, calibrating=True, failed=False, interrupted=True,
-                            stopped_by="memory guard", memory_stop=True)
-    assert learner.get("memory_wait")["try"] == 1 and learner.get("dream_capacity_edges") is None
-    for key in ("memory_wait", "last_memory_stop"):
-        learner.set(key, None)
     # No limit recorded for the probe: measuring is done at what fit.
     learner.set("calibration", {"rows": [{"sequence": 2048, "response_tokens": window}],
                                 "progress": {"measured_sequence": 2048, "target_sequence": 6550}})

@@ -1055,32 +1055,43 @@ def test_a_held_size_is_retried_at_most_twice(store, monkeypatch):
     assert not calibration_state.memory_freed(store)
 
 
-def test_a_held_size_is_tried_again_for_what_it_took_while_nothing_else_can_train(config, store, monkeypatch):
-    """Another program held the memory while a new model was measured: no
-    size with a whole answer in it fitted, and measuring was done. It opened
-    again only at 1.25 times what the held size took, 16.3 GB of 24, and not
-    at all after three stops: with 16 GB free the model never trained."""
-    from songe.platform import Memory
-    from songe.sleep import calibration_state
+def test_a_size_held_before_anything_can_train_is_a_wait_not_the_end(config, store, measured, monkeypatch):
+    """24 GB Mac, a 4B in bf16, 13.3 GB free: 256 tokens fit, the length that
+    holds a whole answer needs 13.7 GB. Measuring was marked done with nothing
+    that can train, and opened again only with 16.5 GB free: 14 to 16 GB were
+    free for the rest of the night, and nothing trained."""
+    from songe.memory import MEMORY_EXIT
+    from songe.sleep.calibration_state import can_train
 
-    window = config.response_tokens
-    probe = {"sequence": window, "response_tokens": window - 8, "token_chunk": 1, "kind": "sequence"}
-    tiny = {"sequence": 15, "response_tokens": 1, "token_chunk": 1, "accumulation": 4}
-    saved = {"rows": [tiny], "held": [probe | {"needed_bytes": 10 * 10**9}],
-             "held_retries": {calibration_state.held_key(probe): 3},
-             "progress": {"completion_reason": "held", "complete": True, "policy": calibration_state.policy_key(config)}}
-    free = {"gb": 0}
-    monkeypatch.setattr("songe.platform.current", lambda: SimpleNamespace(
-        memory=lambda: Memory(24 * 10**9, int(free["gb"] * 10**9), "normal")))
-    monkeypatch.setattr(calibration_state, "_needs_growth", lambda config, store: False)
-    store.set("calibration", saved)
-    for free["gb"], tried in ((9, False), (10, False), (13, True), (16, True)):
-        assert calibration_state.needs_growth(config, store) is tried, free["gb"]
-    # A size that trains was measured: the longer one waits for room to spare, and for three tries.
-    able = tiny | {"sequence": 2 * window + 100, "response_tokens": window}
-    for tries, free["gb"], tried in ((0, 13, False), (0, 16, True), (3, 16, False)):
-        store.set("calibration", saved | {"rows": [tiny, able], "held_retries": {calibration_state.held_key(probe): tries}})
-        assert calibration_state.needs_growth(config, store) is tried, (tries, free["gb"])
+    backend, machine = measured
+    loads = []
+    load = backend.__init__
+    monkeypatch.setattr(backend, "__init__", lambda self, *a: loads.append(1) or load(self, *a))
+    config.calibration_available = False
+    config.response_tokens, config.max_sequence = 512, 8192
+    config.save(store.root)
+    store.sync_steps([step(400)])
+    store.set("calibration", {})
+    backend.capacity = 300
+    calibrate._calibrate(config, store.root, (256, 512, 1024))
+    saved = store.get("calibration")
+    whole = saved["minimum_sequence"] + 512 - 1
+    assert saved["rows"] and not can_train(config, saved)
+    # Not more than this machine has: the guard stopped it beside other apps.
+    backend.capacity, saved["capacity_limits"] = None, []
+    probe = {"sequence": whole, "response_tokens": 512, "token_chunk": 1, "accumulation": 4}
+    stop(saved, probe | {"kind": "sequence", "phase": "train"}, 11.3, 13.3, 2.0, "memory_margin")
+    calibrate.record_capacity_stop(store, saved)
+    saved = store.get("calibration")
+    assert [h["needed_bytes"] for h in saved["held"]] == [int(11.3 * GB)]
+    assert saved["progress"]["complete"] is False
+    loads.clear()
+    for free, code in ((13.3, MEMORY_EXIT), (13.6, MEMORY_EXIT), (13.8, 0)):
+        machine.memory = lambda free=free: Memory(24 * GB, int(free * GB))
+        assert needs_growth(config, store)
+        assert measuring_child(store, monkeypatch) == code
+        assert len(loads) == (code == 0)  # a try that waits loads nothing
+    assert can_train(config, store.get("calibration"))
 
 
 def test_a_one_off_critical_boundary_expires_while_a_held_size_waits(
