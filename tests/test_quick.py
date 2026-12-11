@@ -1288,6 +1288,9 @@ def test_a_wish_said_once_in_two_conversations_meets_when_only_one_names_code(co
         ("Read config from configs/.", "Config lives in the config folder."),
         ("报错信息写到 errors.log。", "报错信息要记到日志里。"),
         ("部署都走 deploy/prod.sh。", "部署时用部署脚本，别手动。"),
+        # The same flag in both, with no other word in common.
+        ("跑测试加 -x。", "Run tests with -x."), ("Use -v.", "Always add -v to the command."),
+        ("提交时加 -s。", "Always use -s when committing."),
     ]
     for a, b in one:
         assert quick.related(a, b) and quick.related(b, a), a

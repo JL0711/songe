@@ -163,6 +163,8 @@ def related(a, b):
         return False
     na, nb = code_names(la), code_names(lb)
     flags = {name for name in na | nb if re.fullmatch("-[a-z]", name)}
+    if any(said_in(flag, la) and said_in(flag, lb) for flag in flags):
+        return True
     na, nb = na - flags, nb - flags
     parts = {w for name in na | nb for w in re.split(r"[^a-z0-9]+", name) if len(w) > 1}
     for name in na | nb | parts:

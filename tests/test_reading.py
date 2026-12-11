@@ -281,7 +281,12 @@ def test_the_questions_examples_pasted_before_a_wish_are_left_out():
         "respuestas cortas por favor", "kurze Antworten bitte", "réponds en une phrase stp", "sois bref", "sé breve",
         "Fasse dich kurz"]),
     ("Keep answers to two or three sentences.", ["别太长", "Don't be so wordy."]),
-    ("Answer in Chinese.", ["用简体回复我", "请用繁體回答", "简体！"]),
+    ("Keep answers short.", ["Write the query. No explanations.", "Can you reply without explanation?", "你话太多了", "你的话太多了。",
+                             "说太多了，精简点", "太长了，说重点", "话说太多了，直接上代码", "Don't write too much.",
+                             "I just want the code without explanations.", "不用写这么多，直接给代码。", "你每次都写太多了。",
+                             # Whose answers they are is said: what else the message names is no matter.
+                             "Your answers are too long, keep them under a page.", "回答太长了，我只想看结论和标题。"]),
+    ("Answer in Chinese.", ["用简体回复我", "请用繁體回答", "简体！", "回答用简体字", "看不懂繁体字。"]),
     ("Use tabs, not spaces.", ["用tab不要空格", "tabs please"]),
     ("Use plain text, not LaTeX.", ["数学符号不要用 $ 包起来，直接写", "Don't wrap the math in dollar signs."]),
     ("No emojis.", ["stop with the smileys"]),
@@ -311,10 +316,18 @@ def test_the_length_of_code_is_not_a_wish_for_short_answers():
         "太长的标题要截断。", "这个函数太长了，拆一下。", "太长了，拆成两个函数。", "太长了，分成两个组件。", "把这段话太多的空格删掉。",
         "这个接口的废话注释删掉", "kannst du kurz die Tests laufen lassen",
         "restart the duel", "重启一下服务", "每次回复都先放一行 TL;DR 总结。", "先写一句话结论，再往下展开。",
+        # What is written, said or left unexplained too much is not always an answer.
+        "日志写太多了，磁盘都满了。", "注释写太多了，删掉一些。", "一次处理一万条的话太多了，改成分批。", "他的话太多了，剪掉一段。",
+        "The worker writes too much to disk, can you cap it?", "The app slows down to the point where it crashes.",
+        "The build fails without any explanation.", "It just exits with no explanation, can you look into it?",
+        "It's too long, the button overflows.", "That's too long for a tweet.", "太长了，标题只要五个字。", "太长了，页面加载要 10 秒。",
+        "Your message is too long error comes up when I paste",
     ):
         assert P.turn_verdict(short, message) == ("task", ""), message
     for wish, message in (("Use tabs, not spaces.", "rename tab_width to indent"), ("Answer in Chinese.", "导出繁体版本"),
                           ("Answer in Chinese.", "add 简体 to the language menu"),
+                          ("Answer in Chinese.", "写个函数把繁体字转换成简体字。"),
+                          ("Use plain text, no LaTeX.", "Fix the formula =SUM($A$1:$A$10) in the sheet."),
                           ("Use plain text, no LaTeX.", "Does the math work if it costs $5?")):
         assert P.turn_verdict({"standing": "yes", "kind": "task", "wish": wish}, message) == ("task", ""), message
 
@@ -380,15 +393,33 @@ def test_a_change_to_the_thing_at_hand_is_no_standing_wish_in_the_users_words():
     # another file. A project, or a kind of file, is there the next time too.
     task = {"standing": "yes", "kind": "task", "wish": "Answer in Chinese."}
     for once in ("把这个文件里的 var 一律改成 let。", "这段代码里的缩进一律改成 4 个空格。", "当前文件的引号一律换成单引号。",
-                 "把下面代码里的 var 一律改成 let。", "这两个文件一律改成 UTF-8 编码。", "这张表一律改成大写。"):
+                 "把下面代码里的 var 一律改成 let。", "这两个文件一律改成 UTF-8 编码。", "这张表一律改成大写。",
+                 # So does a change to what is there, whatever it is in.
+                 "把该文件里的 var 一律改成 let。", "把 utils.py 里的 print 一律换成 logging。", "把 src 目录下的 var 一律改成 let。",
+                 "将 utils.py 里的 print 一律换成 logging。", "该文件里的 print 一律去掉。", "将该函数的返回值一律改为 Promise。"):
         assert P.turn_verdict(task, once) == ("task", ""), once
+    # Not one that says when it is due: a rule.
+    for lasting in ("每次提交前把 console.log 一律改成 logger.debug。", "提交前把 tab 一律换成空格。",
+                    "写代码时把魔法数字一律换成常量。", "翻译的时候把产品名一律换成英文原名。"):
+        assert P.turn_verdict(task, lasting) == ("lasting", lasting), lasting
+    # What is left of a rule without its last part is more than its "when".
+    for whole in ("以后改代码时，只修改当前文件。", "以后提交代码前，先跑一遍本模块的测试。"):
+        assert P.turn_verdict(task, whole) == ("lasting", ""), whole
+    # 本 is in many a word that points at nothing, and a rule can name "that
+    # file" of each file. These lost their exception, or the whole rule.
+    for lasting in ("脚本文件一律放在 scripts/ 目录。", "以后文本文件都用 UTF-8 编码保存。", "基本代码一律写在 core/ 里。",
+                    "以后一律用 tab 缩进，脚本文件除外。", "以后所有文件都用 4 空格缩进，脚本文件用 2 空格。",
+                    "以后每个文件开头都写注释，说明该文件的作用。", "以后新加函数都要写 docstring，说明该函数的参数和返回值。",
+                    "以后改完代码跑一下测试，只跑当前文件的测试就行。"):
+        assert P.turn_verdict(task, lasting) == ("lasting", lasting), lasting
     for lasting in ("这个项目里的 var 一律改成 let。", "这个仓库的代码一律用单引号。", "这类文件一律用 LF 换行。", "这个代码库一律用 pnpm。"):
         assert P.turn_verdict(task, lasting) == ("lasting", lasting), lasting
     # Said to last, but about the file at hand: the lesson question words it.
     assert P.turn_verdict(task, "以后这个文件里都用 let。") == ("lasting", "")
     # A rule that then asks for the thing at hand by it is the rule alone.
     for rule, redo in (("代码块一律用 4 空格缩进", "，把这段代码重新排一下。"), ("命令一律放进 console 代码块", "，这个回答也改一下。"),
-                       ("以后代码块都用 4 空格缩进", "，把这段代码重新排一下。"), ("每个函数一律加注释", "，这个函数也是。")):
+                       ("以后代码块都用 4 空格缩进", "，把这段代码重新排一下。"), ("每个函数一律加注释", "，这个函数也是。"),
+                       ("以后用 4 空格缩进", "，把该文件重新排一下。")):
         assert P.turn_verdict(task, rule + redo) == ("lasting", rule + "。"), rule
 
 
@@ -463,6 +494,9 @@ def test_words_that_also_complain_say_a_wish_lasts_only_where_they_ask():
         "Never use `var` here.", "Use uv, never pip.", "从今以后回答都用中文。", "麻烦以后用中文回答。", "以後都用中文。",
         "以后再也别用双引号。", "以后的回答都先写总结。",
         "以后不管怎么改都要跑测试。", "以后无论是不是急事都先写测试。", "以后先说怎么做，再写代码。", "以后提交信息写清楚为什么改。",
+        "以后改代码之前先告诉我你打算怎么改。", "以后不要随便重构，除非我说怎么改。", "以后每次都说明为什么这么改。",
+        "以后注释里写为什么，不要写是什么。", "以后每个 README 都要写怎么安装和怎么运行。", "以后不用教我怎么写，直接给代码。",
+        "以后提交前看看是不是有漏删的 console.log。",
         "以后能不能都用中文？", "以后回答可以短一点吗？",
         "这个仓库的命令一律用 console 代码块。", "Desde ahora usa uv.", "D\u00e9sormais, r\u00e9ponds en fran\u00e7ais.",
     ):
@@ -472,10 +506,28 @@ def test_words_that_also_complain_say_a_wish_lasts_only_where_they_ask():
         "I restarted it, always the same error.", "Broken again, always getting a 500.", "Never mind, it works.",
         "Never seen this error before.", "It worked, never failed.",
         "Why does it always crash?", "What changes going forward?", "Keep it as a rule of thumb.",
-        "以后怎么跑测试？", "以后怎么跑测试", "不管了，以后怎么跑测试？", "升级 Node 以后就报错。", "跑完测试以后再提交。", "以后再说。", "以后的版本会修吗？", "为什么请求一律返回 403？",
+        "以后怎么跑测试？", "以后怎么跑测试", "不管了，以后怎么跑测试？",
+        # Asked without a question mark, or after "have a look".
+        "以后测试怎么跑", "以后我怎么部署到线上", "以后这个服务怎么重启啊", "以后升级依赖怎么弄比较好",
+        "问一下，以后怎么回滚到上一个版本", "不管了，以后怎么跑测试", "以后怎么检查证书有没有过期", "以后怎么先编译再运行",
+        "帮我看看为什么这些请求一律返回 403。", "我想知道为什么所有接口一律返回 500", "不知道怎么回事，登录请求一律返回 401。",
+        "升级 Node 以后就报错。", "跑完测试以后再提交。", "以后再说。", "以后的版本会修吗？", "为什么请求一律返回 403？",
         "Siempre falla en CI.", "The tests pass now.",
     ):
         assert not P.lasts(said), said
+
+
+def test_a_long_pasted_message_is_read_quickly():
+    import time
+
+    from songe.reading import prompts as P
+
+    short = {"standing": "yes", "kind": "task", "wish": "Keep answers short."}
+    started = time.perf_counter()
+    for pasted in ("以后" * 20_000, "把" * 20_000 + "一律", "之前" * 10_000 + "把 a 一律改成 b", "your answers are " * 3_000):
+        assert P.turn_verdict(short, pasted) == ("task", "")
+        assert not P.lasts(pasted) and P.own_words(pasted) == ""
+    assert time.perf_counter() - started < 20
 
 
 def test_a_wish_that_says_nothing_the_user_wrote_is_not_used():
@@ -521,15 +573,28 @@ def test_a_wish_that_says_nothing_the_user_wrote_is_not_used():
                 "From now on answer in English. Update the README in the same commit."):
         assert P.own_words(two) == "", two
     for redo in ("重来。", "麻烦按这个格式重写一遍，谢谢。", "改一下。", "再试一次。", "把它重新格式化一下。", "谢谢你！", "重新跑一遍告诉我结果。",
-                 "请用中文重新回答。", "这个重写一下。", "再来。", "再改改。", "重新跑一下测试。", "好的，谢谢。"):
+                 "请用中文重新回答。", "这个重写一下。", "再来。", "再改改。", "重新跑一下测试。", "好的，谢谢。",
+                 "请更新代码。", "帮我改一下代码。", "改一下这个 Dockerfile。", "你再改改这段代码。", "重写一遍上面那段。", "重新提交一下。"):
         assert P.own_words("以后回答一律用中文。" + redo) == "以后回答一律用中文。", redo
     for redo in ("Please redo it, thanks.", "Try again.", "Rewrite the CSS with that prefix.", "Thanks!", "Fix that.",
                  "Can you update the code?", "Re-run and report the location.", "Do it again.", "Run the tests again.",
-                 "Redo your previous answer.", "Please fix the code above.", "Could you please rewrite it with spaces?"):
+                 "Redo your previous answer.", "Please fix the code above.", "Could you please rewrite it with spaces?",
+                 "Fix it and run the tests.", "Can you redo the last snippet that way?", "Now fix the code you just wrote."):
         assert P.own_words("From now on use tabs. " + redo) == "From now on use tabs.", redo
-    # A sentence inside a quotation ends nothing.
-    master = "以后每次改完都说一句“搞定！谢谢主人”。"
-    assert P.own_words(master) == master
+    # One rule in two sentences, the second like a request to do it again.
+    for two in ("以后先写测试。再改代码。", "From now on run the linter first. Then run the tests again."):
+        assert P.own_words(two) == "", two
+    # A sentence inside a quotation or brackets ends nothing.
+    for whole in ("以后每次改完都说一句“搞定！谢谢主人”。", 'Always start your reply with "Sure! Here you go." and then answer.',
+                  "Always start with “Sure! Here you go.” and then answer.",
+                  "Always answer in English (except code. Keep that as is)."):
+        assert P.own_words(whole) == whole
+    from songe.reading.rules import SENTENCES
+
+    for two in ("Use the users' table. Keep the users' ids.", 'Always be polite. Say "thanks" at the end.',
+                'Use 2" margins. Use 3" headers.', "Do this. a) use tabs b) no semicolons",
+                "I like tabs. Never use spaces (they break make)."):
+        assert len(SENTENCES.split(two)) == 2, two
     # What points back at the conversation says nothing in a later one.
     for back in ("Never do that again.", "Always start your reply with that.", "以后都按这个写。", "以后一律照这个格式来。重写一遍。"):
         assert P.own_words(back) == "", back

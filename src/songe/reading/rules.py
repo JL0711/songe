@@ -203,9 +203,11 @@ DEICTIC = re.compile(
 # sentence, and the note kept its "重写一遍。" (asked of that answer only). Not
 # inside a quotation or brackets ("每次都说“好的！主人”，然后再回答。"): there a
 # closing mark comes next, with no opening one before it. A straight mark
-# closes where a pause follows it ("...都说"搞定！谢谢"。").
+# closes where a pause follows it ("...都说"搞定！谢谢"。"); in English not after a
+# space or a number ("Use 2" margins."), nor does the bracket of "a)".
 SENTENCES = re.compile(
-    r"(?<=[.!?])\s+|(?<=[。！？])\s*(?=[^\s。！？」』”’）)\]】》])"
+    r"(?<=[.!?])\s+(?![^“”]{0,80}”)(?![^()]{0,80}(?:\w\w|[.!?\"])\))(?![^\"]{0,80}(?<=[^\s\d])\"(?:[\s,.!?;:)]|$))"
+    r"|(?<=[。！？])\s*(?=[^\s。！？」』”’）)\]】》])"
     r"(?![^“”‘’「」『』【】《》（）]{0,80}(?:[”」』】》]|’(?![A-Za-z])|(?<![0-9A-Za-z])）))"
     r"(?![^\"]{0,80}(?<=\S)\"(?:[\s，。！？；：、）,.!?;:)]|$))(?![^']{0,80}(?<=\S)'(?:[\s，。！？；：、）,.!?;:)]|$))"
 )
