@@ -403,7 +403,7 @@ async def changes(row, signal, reader, *, agent=False, frame=None):
         # than the user's: it would teach answering them in that one.
         return False, why | {"changes": "another language"}, taught
     if agent:
-        from .walk import is_the_step, way_of, where_due
+        from .walk import all_of_it, is_the_step, way_of, where_due
 
         # Only what each does at the step the lesson is about is compared: an
         # answer that is still looking around says nothing about how it does
@@ -422,9 +422,11 @@ async def changes(row, signal, reader, *, agent=False, frame=None):
         # `flake8 src`, or against a reply that the code is fine. Live
         # (qwen3:4b-instruct, 2026-12-10) the judge was asked about 23 such
         # scenes and kept 13: in 5 it preferred the answer without the step in
-        # both orders, in 5 its two orders did not agree.
-        mine = way_of(taught, said)
-        if mine & way_of(intended, said) and not mine & way_of(plain, said):
+        # both orders, in 5 its two orders did not agree. By the lesson alone:
+        # the user's words can quote the command that was wrong.
+        rule = signal.get("lesson") or ""
+        mine, due = way_of(taught, rule), way_of(intended, rule)
+        if due and due <= mine and not mine & way_of(plain, rule) and all_of_it(taught, intended, rule):
             return True, why | {"changes": "what the lesson names"}, taught
     # The user's own words when there are any: the lesson is a model's
     # reading of them, and a 4B reader's can miss the point ("Just the code."
@@ -464,12 +466,14 @@ async def at_its_own_step(row, reader, context, plain, taught, intended, said, f
     """(context, plain, taught) where the two are compared: where the teacher
     took the step, or, when the model without the note only looked around
     there, where it comes to the step itself (walk.on_its_own) if the teacher
-    takes the step there too. The scene is then trained from that point."""
+    takes the step there too. The scene is then trained from that point. An
+    answer with no text and no call (a model that reasoned until its tokens
+    were used up) looks at nothing, and is compared as it is."""
     from ..sleep.prompts import practice_messages
     from .frame import later_steps
     from .walk import act, is_the_step, on_its_own, where_due
 
-    if where_due(plain, intended, said):
+    if where_due(plain, intended, said) or not plain.get("tool_calls"):
         return context, plain, taught
     found = await on_its_own(reader, row, acted_on(plain), intended, said, frame)
     if not found:

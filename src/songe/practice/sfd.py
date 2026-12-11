@@ -300,7 +300,7 @@ async def attach(store, reader, row, lesson, state):
     if not text:
         return False
     row["sfd"] = {"version": version, "text": text} | ({"kept_share": round(share, 3)} if share is not None else {})
-    if not is_the_step(again, intended):
+    if not is_the_step(again, intended, lesson):
         # A reference that looks around instead (a git status where the
         # lesson is about the commit) pulls the teacher away from the step
         # (live, Qwen3.8-27B: 1 rewrite in 3).

@@ -459,6 +459,77 @@ def test_a_lead_up_that_does_not_go_the_lessons_way_stays():
         assert before_lesson_step(broken, RUFF) == (broken, 0)
 
 
+@pytest.mark.parametrize("lesson,command", [
+    ("After a change in src/, run `pytest`.", "pytest"),
+    ("Run the tests again after every fix.", "pytest -q"),
+    ("Rerun the pytest suite to see that it passes.", "pytest -q"),
+    ("Show me the `git diff` at the end.", "git diff"),
+    ("Nach jeder Änderung `cargo test` laufen lassen.", "cargo test"),
+    ("改完代码以后要再跑一遍 `npm test`。", "npm test"),
+    ("最后跑一遍 `npm test`。", "npm test"),
+    ("After a change in src/, run the tests.", "pytest src/"),  # the change is in the folder that the step names too
+])
+def test_a_step_that_is_due_after_a_change_is_not_done_before_it(lesson, command):
+    """The failing `pytest` before the fix was taken for the one due after it:
+    the scene was cut to the user's request, where the agent runs the tests
+    with the note and without it."""
+    run, fix = step("run_command", "1 failed", command=command), step("write", path="src/cart.py", content="x = 1\n")
+    scene = scene_of(run, moment=fix, due=run)
+    assert before_lesson_step(scene, lesson) == (scene, 0)
+    cut, n = before_lesson_step(scene_of(run, fix, moment=run, due=run), lesson)  # done after the change as well
+    assert n == 1 and cut["steps"] == [run] and cut["moment"]["step"] == fix
+
+
+def test_a_change_that_is_itself_the_step_is_not_one_that_makes_it_due():
+    """The line in CHANGELOG.md is a change of a file too, and shows the way."""
+    fix, line = step("write", path="src/cart.py", content="x = 1\n"), step("write", path="CHANGELOG.md", content="- VAT\n")
+    cut, n = before_lesson_step(scene_of(fix, moment=line, due=line), "After every change add a line to CHANGELOG.md.")
+    assert n == 1 and cut["steps"] == [] and cut["moment"]["step"] == fix
+
+
+def test_a_look_into_the_folder_a_program_works_on_is_not_its_run():
+    """The `cat src/cart.py` before it was taken for the `ruff check src/`
+    that is due, and the scene cut to the user's request."""
+    lesson, look = "Lint src/ with `ruff check`, never flake8.", step("run_command", "x = 1", command="cat src/cart.py")
+    scene = scene_of(look, moment=step("write", path="src/cart.py", content="x = 2\n"), due=step("run_command", command="ruff check src/"))
+    assert before_lesson_step(scene, lesson) == (scene, 0)
+    tests = scene | {"right_steps": [step("run_command", command="cd src && make test")]}
+    assert before_lesson_step(tests, "The tests of the shop are in src/.") == (tests, 0)
+    assert before_lesson_step(scene | {"right_steps": [step("run_command", command="cat src/tax.py")]}, "Read the code in src/ first.")[1] == 2
+
+
+def test_the_runner_of_a_lessons_program_in_the_lead_up_is_not_its_step():
+    """"Use uv add, never pip": the scene was cut before the `uv run pytest`
+    that shows which package is missing."""
+    tests = step("run_command", "ModuleNotFoundError: No module named 'httpx'", command="uv run pytest -q")
+    scene = scene_of(moment=tests, due=step("run_command", command="uv add httpx"))
+    assert before_lesson_step(scene, "Add packages with `uv add`, never with pip.") == (scene, 0)
+    assert before_lesson_step(scene, "Use uv, never pip.")[1] == 1  # any use of it shows the way
+
+
+def test_only_what_a_shell_step_runs_is_what_it_does():
+    """Live (qwen3:4b-instruct): `alembic upgrade head` with "Example:
+    ./scripts/dbctl migrate" in its `code` was cut as the lesson's step, and a
+    commit with `FF_` beside it passed for a search with that prefix."""
+    dbctl, flags = "Use ./scripts/dbctl for all migrations, never alembic.", "Put `FF_` in front of every feature flag you search."
+    wrong = step("run_command", command="alembic upgrade head", code="# Example: ./scripts/dbctl migrate")
+    scene = scene_of(moment=wrong, due=step("run_command", command="./scripts/dbctl migrate"))
+    assert before_lesson_step(scene, dbctl) == (scene, 0)
+    commit = step("run_command", command="git commit -am 'FF_ batch export'", code="FF_ batch export")
+    assert "ff_" in off_its_lesson({"right_steps": [commit]}, flags)
+    assert way(step("run_command", command="python app.py", path="settings.yaml"), "The port is in settings.yaml.") == set()
+    assert way(step("run_command", code="cat configs/app.toml"), CONFIGS) == {"configs/"}  # its command, in another field
+
+
+def test_a_path_is_the_same_one_as_windows_writes_it():
+    """The teacher's read of configs\\app.toml was still looking around."""
+    look = step("read_file", path="configs/app.toml")
+    assert is_the_step(call("read_file", path="C:\\w\\shop\\configs\\app.toml"), look, CONFIGS)
+    assert not is_the_step(call("read_file", path="C:\\w\\shop\\app.toml"), look, CONFIGS)
+    assert is_the_step(call("write", filePath="src\\cart.py", content="x"), step("write", path="src/cart.py"))
+    assert way(step("write", path="deploy\\Dockerfile"), "Use USER appuser in every Dockerfile.") == {"dockerfile"}
+
+
 def test_a_lesson_about_where_things_are_read_ends_at_the_look():
     look = step("read_file", path="configs/app.toml")
     write = step("run_command", command="echo 'port = 81' > configs/app.toml")
@@ -467,6 +538,16 @@ def test_a_lesson_about_where_things_are_read_ends_at_the_look():
     # Where a file goes is the write's, and a lesson of another kind ends where it did.
     assert to_lesson_step(scene, "Put new settings in configs/.") == (scene, 0)
     assert to_lesson_step(scene, "Keep every key in configs/app.toml lowercase.") == (scene, 0)
+
+
+def test_a_look_is_the_step_only_where_one_clause_names_both():
+    """"CHANGELOG.md: one line each, so that people read it" was practised at
+    the read of CHANGELOG.md, not at the line that is written."""
+    look, write = step("read_file", path="CHANGELOG.md"), step("write", path="CHANGELOG.md", content="- Round VAT\n")
+    scene, rule = {"right_steps": [look, write]}, "Every change gets a line in CHANGELOG.md."
+    for lesson in ("Keep each entry of CHANGELOG.md on one line, so that people read it.", "CHANGELOG.md 每条只写一行，方便大家看。"):
+        assert to_lesson_step(scene, lesson) == (scene, 0), lesson
+    assert to_lesson_step(scene, f"{rule}\nI read CHANGELOG.md, it has no line for this.", rule) == (scene, 0)
 
 
 def test_what_a_lesson_forbids_is_not_what_it_asks_for():
@@ -505,6 +586,19 @@ def test_a_scene_whose_last_step_has_nothing_of_its_lesson_is_not_usable():
         assert said(due, lesson) is None, lesson
 
 
+@pytest.mark.parametrize("due,lesson", [
+    (step("write", path="tests/test_cart.py", content="x"), "Every new function in src/ needs a unit test."),
+    (step("write", path="src/Button.tsx", content="x"), "Follow the style guide in docs/style.md."),
+    (step("write", path="src/cart.py", content="def total_price(): ...\n"), "Use `snake_case` for function names."),
+    (step("write", path="src/cart.ts", content="export const total = 1;\n"), "No `console.log` in committed code."),
+])
+def test_a_step_is_refused_only_for_what_it_cannot_do_without(due, lesson):
+    """The test for a function of src/ is in tests/: its writer was told that
+    it has nothing of src/ in it, and wrote a worse scene."""
+    assert off_its_lesson({"right_steps": [due]}, lesson) is None
+    assert off_its_lesson({"right_steps": [due]}, "New notes go to `docs/notes/`.")  # where a file goes is in its path
+
+
 # --- the same act by another tool ---
 
 
@@ -527,6 +621,49 @@ def test_the_same_act_by_another_tool_is_the_same_step():
     assert not is_the_step(call("search_code", query="export"), search, flags)
     # A program is the same one by any path to it.
     assert is_the_step(call("run_command", command="bash scripts/dbctl history"), step("run_command", command="./scripts/dbctl history"))
+
+
+@pytest.mark.parametrize("command,does", [
+    ("npm test 2>&1 | tee test.log", ("run", "")),
+    ("./scripts/dbctl history > history.txt", ("run", "")),
+    ("git commit -am 'refactor: Cart -> Basket'", ("run", "")),
+    ("python3 tax.py > out.txt", ("run", "")),
+    ("python3 -c \"open('a.txt', 'w').write('x')\"", ("write", "a.txt")),
+    ("mkdir -p docs && echo '- a -> b' >> docs/plan.md", ("write", "docs/plan.md")),
+])
+def test_a_command_that_keeps_what_it_prints_is_what_its_program_does(command, does):
+    """`npm test | tee test.log` was a write of test.log: the teacher's plain
+    `npm test` was not the step."""
+    assert deed("bash", {"command": command}) == does
+
+
+@pytest.mark.parametrize("lesson,due,same,other", [
+    (RUFF, "ruff check src", ("bash -c 'ruff check .'", ".venv/bin/ruff check .", "pip install ruff && ruff check ."),
+     ("which ruff", "where ruff", "cat ruff.toml", "pip install ruff", "py -m pip install ruff", "uv add --dev ruff", "echo 'Using ruff check'")),
+    ("Use ./scripts/dbctl, never alembic.", "./scripts/dbctl history", ("cd /w/shop && bash scripts/dbctl version",),
+     ("cat scripts/dbctl", "git add scripts/dbctl", "chmod +x ./scripts/dbctl")),
+    ("Pin the version of what you install.", "pip install httpx==0.27", ("uv pip install httpx==0.27",), ("pip list", "echo 'pip install httpx'")),
+    (CONFIGS, "cat configs/app.toml", ("cat /w/shop/configs/app.toml", "cd configs && cat app.toml"), ("cat app.toml", "cat src/app.toml")),
+])
+def test_a_command_that_only_names_the_program_or_the_file_is_not_the_step(lesson, due, same, other):
+    """Live (qwen3:4b-instruct, 2026-12-10): the walk ended at the teacher's
+    `pip install ruff`, before any `ruff check`."""
+    for command in (due, *same, *other):
+        at = is_the_step(call("run_command", command=command), step("run_command", command=due), lesson)
+        assert at is (command not in other), command
+
+
+def test_a_file_put_where_the_lesson_says_is_the_step_whatever_its_name():
+    """"New unit tests go to tests/unit/": the teacher's file there had another
+    name than the scene's, and the student's one in tests/ was a look around."""
+    lesson, due = "New unit tests go to `tests/unit/`.", step("write", path="tests/unit/test_cart.py")
+    assert is_the_step(call("write", path="tests/unit/test_totals.py", content="x"), due, lesson)
+    assert not is_the_step(call("write", path="src/totals.py", content="x"), due, lesson)
+    assert where_due(call("write", path="tests/test_totals.py", content="x"), due, lesson)
+    assert not where_due(call("write", path="README.md", content="x"), due, lesson)
+    # Any other lesson is about the file of its step.
+    another, due = call("write", path="src/b.py", content="x"), step("write", path="src/a.py")
+    assert not is_the_step(another, due, "Use type hints in src/.") and not where_due(another, due, "Use type hints.")
 
 
 def test_a_look_in_another_place_is_the_step_done_another_way():
@@ -696,6 +833,119 @@ def test_a_scene_is_asked_for_three_times_at_most(store):
     assert row["drop"] == "parses"
 
 
+def learned(store, writer, lesson, words="No, that is wrong."):
+    """The one scene written for this lesson and these words of the user."""
+    corrected_twice(store)
+    with store.connect() as db:
+        for sid, signal in db.execute("SELECT id, payload FROM signals").fetchall():
+            db.execute("UPDATE signals SET payload=? WHERE id=?",
+                       (json.dumps(json.loads(signal) | {"lesson": lesson, "text": words}), sid))
+    asyncio.run(practice.write(store, writer, 1))
+    (row,) = practice.practice(store)
+    return row
+
+
+@pytest.mark.parametrize("shape", [
+    {"request": {"text": "Fix the VAT."}},
+    {"steps": [{"say": ["Let me look."], "tool": "shell", "args": args(command="git status"), "output": ""}]},
+    {"files": ["tax.py"]},
+    {"steps": ["look at tax.py"]},
+    {"moment": "the tests failed"},
+    {"right_steps": [{"say": "", "tool": "shell", "args": "git commit -m x", "output": ""}]},
+])
+def test_a_scene_in_another_shape_is_written_again(store, shape, monkeypatch):
+    """A server that does not hold the model to the schema (mlx-lm): such a
+    scene raised, and three of them in a row ended the night."""
+    monkeypatch.setattr(practice, "RETRY_WAITS", (0, 0))
+    writer = Writing(STEPPED | shape, STEPPED)
+    (row,) = acted(store, writer)
+    assert row["drop"] is None and len(writer.wrote) == 2 and "not in the shape asked for" in writer.wrote[1]
+
+
+def test_a_writer_that_never_gives_the_shape_does_not_end_the_night(store, monkeypatch):
+    """Its scene is one that was not built, and the next one is written."""
+    monkeypatch.setattr(practice, "RETRY_WAITS", (0, 0))
+    writer = Writing(STEPPED | {"moment": "the tests failed"})
+    (row,) = acted(store, writer)
+    assert len(writer.wrote) == 3 and row["drop"] == "built" and row["problems"] == ["not in the shape asked for"]
+
+
+def test_a_file_written_as_a_list_of_its_lines_does_not_end_the_night(store, monkeypatch):
+    """It was built, and the walk's next `cat` of that file raised."""
+    monkeypatch.setattr(practice, "RETRY_WAITS", (0, 0))
+    lines = step("write") | {"args": {"path": "notes.md", "content": ["one", "two"]}}
+    writer = Writing(STEPPED | {"steps": [lines]}, teacher=("cat notes.md", "git commit -am 'fix: round VAT'"))
+    assert len(acted(store, writer)) == 1
+
+
+@pytest.mark.parametrize("later", [
+    {"files": [{"path": "tax.json", "content": "rate = 20"}]}, {"right_steps": []}, {"error": "no answer"},
+])
+def test_a_scene_that_only_seems_to_miss_its_lesson_is_kept_in_hand(store, later):
+    """The writer was told, and what it wrote then could not be used: the
+    scene that could was gone."""
+    writer = Writing(STEPPED, STEPPED | later)
+    row = learned(store, writer, "Ship with `make release`.")
+    assert "nothing of make release" in writer.wrote[1]
+    assert row["drop"] is None and len(row["scene"]["right_steps"]) == 2
+
+
+LINTED, FIXED = step("shell", "All checks passed!", command="ruff check ."), step("write", path="a.py", content="x = 1\n")
+
+
+@pytest.mark.parametrize("lesson,words,scene,lead_up,right", [
+    # What a scene has to have in it (live, qwen3:4b-instruct, 2026-12-10: five of one lesson's eight scenes).
+    ("Use the exact path the user gives.", "No, the plan goes to `docs/specs/`.", {}, 1, 2),
+    # When its step is due: the lead-up still ends before the first `ruff check`.
+    (RUFF, "You ran flake8 again.", {"steps": [LINTED], "moment": {"kind": "tool_result", "step": FIXED}, "right_steps": [LINTED]}, 0, 1),
+    # Whether a look is its step.
+    ("Every change gets a line in CHANGELOG.md.", "I read CHANGELOG.md, it has no line for this.",
+     {"right_steps": [step("read", path="CHANGELOG.md"), step("write", path="CHANGELOG.md", content="- VAT\n")],
+      "files": [*STEPPED["files"], {"path": "CHANGELOG.md", "content": "# Changes\n"}]}, 1, 2),
+])
+def test_the_users_words_do_not_decide_over_a_scene(store, lesson, words, scene, lead_up, right):
+    """They name files of their own project and what went wrong there; the
+    teacher's note has only the lesson."""
+    writer = Writing(STEPPED | scene)
+    row = learned(store, writer, lesson, words)
+    assert len(writer.wrote) == 1
+    assert (len(row["scene"]["steps"]), len(row["scene"]["right_steps"])) == (lead_up, right)
+
+
+@pytest.mark.parametrize("lesson,due,taught", [
+    ("Always sign off commits: use `git commit -s`.", "git commit -s -am 'fix: round VAT'", "git commit -am 'fix: round VAT'"),
+    ("Lint with `ruff check`, never with `--fix`.", "ruff check .", "ruff check --fix ."),
+    ("`git commit` messages are in English, signed off with -s.", "git commit -s -m 'Round VAT'", "git commit -s -m '增值税取整'"),
+    ("Git commits name their ticket.", "git commit -am 'SHOP-12: round VAT'", "git commit -am 'Round VAT'"),
+    ("Always add `-sS` and `--fail-with-body` to curl.", "curl -sS https://x/api", "curl -sS https://x/api"),
+    ("Run `npm run lint` before you report back.", "npm run lint", "npm run build"),
+    ("Read app.toml in configs/, not in the project root.", "cat configs/app.toml", "cat app.toml"),
+    ("Keep README.md under 40 lines.", "echo '# VAT' > README.md", "echo 'All of the VAT rules: ...' > README.md"),
+])
+def test_the_judge_is_asked_where_the_teachers_own_call_may_not_follow(store, lesson, due, taught):
+    """The teacher's `git commit` without the -s of its lesson was kept for
+    "what the lesson names": the student had made no commit at all."""
+    writer = Writing(STEPPED | {"right_steps": [step("shell", command=due)]}, plain=None, teacher=(taught,))
+    row = learned(store, writer, lesson)
+    assert row["walk"]["end"] == "reached" and "changes" in writer.asked and row["why"]["changes"] != "what the lesson names"
+
+
+def test_the_judge_is_asked_about_a_command_that_only_the_users_words_name(store):
+    """"You ran `npm test` for the whole repo": the teacher's, run once more,
+    was "what the lesson names"."""
+    writer = Writing(STEPPED | {"right_steps": [step("shell", command="npm test -w packages/tax")]}, plain=None, teacher=("npm test",))
+    row = learned(store, writer, "Run only the tests of the package you changed.", "You ran `npm test` for the whole repo.")
+    assert "changes" in writer.asked and row["why"]["changes"] != "what the lesson names"
+
+
+def test_a_file_put_where_the_lesson_says_needs_no_judge(store):
+    """The teacher's note is in docs/notes/ and the student's is not."""
+    writer = Writing(STEPPED | {"right_steps": [step("shell", command="echo '- VAT' > docs/notes/vat.md")]},
+                     plain="echo '- VAT' > vat.md", teacher=("echo '- VAT' > docs/notes/rounding.md",))
+    row = learned(store, writer, "New notes go to `docs/notes/`.")
+    assert row["drop"] is None and row["why"]["changes"] == "what the lesson names" and "changes" not in writer.asked
+
+
 def test_code_tells_the_lessons_way_from_another_without_the_judge(store):
     """The judge took the side of "All good, nothing to do" where the lesson
     says to run a program."""
@@ -740,6 +990,26 @@ def test_a_student_that_looks_around_first_is_compared_at_its_own_step(store, mo
     assert ran == ["git diff --cached", "git status --short"]
     (only,) = pool.practice_steps(store)
     assert only["context"] == there
+
+
+@pytest.mark.parametrize("lesson,due,first,followed", [
+    ("Ask me before you delete anything.", step(say="May I delete old/?"), "rm -rf old", False),
+    ("Answer the question, do not touch the code.", step(say="It rounds twice."), "sed -i s/0.2/0.19/ tax.py", False),
+    ("Just answer the question.", step(say="It rounds twice."), "sed -i s/0.2/0.19/ tax.py", False),
+    ("先跑 `pytest` 再改代码。", step("shell", command="pytest -q"), "sed -i s/0.2/0.19/ tax.py", False),
+    ("Sign off commits with `git commit -s`.", step("shell", command="git commit -s -m x"), "sed -i s/0.2/0.19/ tax.py", True),
+    ("End your report with a Risks: line.", step(say="Done.\nRisks: none"), "pytest -q", True),
+    ("After changing src/, run `pytest`.", step("shell", command="pytest src/"), "git diff src/", True),
+    ("Use ./scripts/dbctl, never alembic.", step("shell", command="./scripts/dbctl up"), "cat ./scripts/dbctl", False),
+])
+def test_a_student_is_not_followed_past_what_its_step_comes_before(store, lesson, due, first, followed):
+    """"Ask me before you delete anything": followed past its `rm -rf old`, the
+    student was trained to ask when the files were gone."""
+    ran = due["args"]["command"] or None
+    writer = LooksFirst([first], plain=ran and ran.replace(" -s", ""), teacher=(ran,))
+    writer.scene = STEPPED | {"right_steps": [due]}
+    row = learned(store, writer, lesson, "You did that before I had said a word!")  # no word of it counts
+    assert row["walk"]["end"] == "reached" and row["walk"].get("own_steps") == (1 if followed else None)
 
 
 def test_a_student_that_only_looks_around_is_not_followed_for_ever(store):

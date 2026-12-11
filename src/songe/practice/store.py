@@ -215,43 +215,59 @@ def project_name(scene):
     return name[:40] or "project"
 
 
-def unusable(scene, frame, lesson):
+def unusable(scene, frame):
     """What is wrong with the form of an agent's scene, in words for its
-    writer; None when it can be walked: it builds, its files parse, and it
-    ends in the step its lesson is about."""
-    _, problems, ws = build_scene(scene, frame)
+    writer; None when it can be walked: it builds and its files parse. Raises
+    where a part of it is not of the kind asked for (write_scene)."""
+    messages, problems, ws = build_scene(scene, frame)
+    files = {f["path"]: f["content"] for f in scene.get("files") or [] if isinstance(f, dict) and f.get("path")}
+    # Raises where one is no text (a file as a list of its lines), or the walk would.
+    "".join([*files.values(), *ws.files.values(), *(m["content"] for m in messages)])
     if problems:
         return problems[0]
-    files = {f["path"]: f["content"] for f in scene.get("files") or [] if isinstance(f, dict) and f.get("path")}
     for path, text in (files | ws.files).items():
         if wrong := parse_error(path, text or ""):
             return f"{wrong} (a .json file holds JSON and nothing else)" if path.endswith(".json") else wrong
-    return off_its_lesson(scene, lesson)
+    return None
 
 
-async def write_scene(reader, prompt, schema, frame, lesson):
+async def write_scene(reader, prompt, schema, frame, lesson, rule):
     """(the scene an agent's lesson is practised in, how many right steps were
     cut). The form a small model gets wrong is put right (practice/mend), its
     right steps end at the step the lesson is about and its lead-up before it
     (practice/walk). A scene that still cannot be used is written again, the
     writer told what was wrong, WRITINGS times at most: it was dropped by the
     first checks, and nothing took its place (live, qwen3:4b-instruct,
-    2026-12-10: 47 of 128 scenes)."""
+    2026-12-10: 47 of 128 scenes). One that can be walked and only seems to
+    miss its lesson is kept in hand: a later writing can be worse, or none.
+
+    lesson: with the user's own words, which name its step too; rule: the
+    lesson alone, for where those words would mislead."""
+    sound = None
     found = []  # all of it: the same question again would be answered from the cache
     for _ in range(WRITINGS):
         again = P.AGAIN.format(wrong="\n".join(f"- {wrong}" for wrong in found)) if found else ""
         scene = await reader.ask(prompt + again, schema, "dream", temperature=0.8, max_tokens=4000)
         if "error" in scene:
-            return scene, 0
-        scene, cut = to_lesson_step(mended(scene, frame["tools"]), lesson)
-        if not frame["tools"] or not scene.get("right_steps"):
-            return scene, cut
-        scene, _ = before_lesson_step(scene, lesson)
-        wrong = unusable(scene, frame, lesson)
+            return sound or (scene, 0)
+        try:
+            scene, cut = to_lesson_step(mended(scene, frame["tools"]), lesson, rule)
+            scene, _ = before_lesson_step(scene, lesson, rule)
+            wrong = unusable(scene, frame)
+            if not frame["tools"] or not scene.get("right_steps"):
+                return sound or (scene, cut)
+            if not wrong:
+                wrong, sound = off_its_lesson(scene, rule), (scene, cut)
+        except (AttributeError, KeyError, TypeError, ValueError) as exc:
+            # A server that does not hold the model to the schema (mlx-lm):
+            # `files` as names, a step as a text. It raised, and three such
+            # scenes in a row ended the night.
+            logger.warning("practice_scene_shape: %s: %s", type(exc).__name__, exc)
+            scene, cut, wrong = {"error": "not in the shape asked for"}, 0, "it was not in the shape asked for"
         if not wrong:
             break
         found.append(wrong)
-    return scene, cut
+    return sound or (scene, cut)
 
 
 async def write_one(store, reader, signal, variant, request, items, lessons, workdir):
@@ -270,7 +286,8 @@ async def write_one(store, reader, signal, variant, request, items, lessons, wor
     )
     said = f"{signal.get('lesson') or ''}\n{signal.get('text') or ''}"  # the user's own words name it too
     scene, cut = await write_scene(
-        reader, prompt, P.scene_schema(request.get("tools"), tools), frame_from_request(request, "project"), said
+        reader, prompt, P.scene_schema(request.get("tools"), tools), frame_from_request(request, "project"), said,
+        signal.get("lesson") or "",
     )
     row = {
         "id": f"{signal['id']}#v{variant}",

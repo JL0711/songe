@@ -13,7 +13,8 @@ from songe import cloud
 from songe.practice import pool, sfd, walk
 from songe.practice import store as practice
 from tests.test_practice import corrected_twice
-from tests.test_practice_multistep import Acting
+from tests.test_practice_multistep import STEPPED, Acting
+from tests.test_reading import args
 
 CLOUD = '{"say": "Committing.", "tool": "shell", "arguments": {"command": "git commit -am \'fix: round VAT\'"}}'
 
@@ -235,3 +236,27 @@ def test_a_rewrite_that_looks_around_is_not_added(store, monkeypatch):
     assert "stronger model" not in row["teacher_note"]
     counts = practice.counts(store)
     assert counts["sfd"] == 0 and counts["sfd_by"] == {"not at the step": 1}
+
+
+def test_a_rewrite_that_reads_another_file_is_not_added(store, monkeypatch):
+    """"Read settings from configs/": without the lesson any read was the step,
+    and a reference that reads tax.py went into the teacher's note."""
+    from songe import lessons
+
+    cloud_on(monkeypatch, ['{"say": "", "tool": "shell", "arguments": {"command": "cat configs/app.toml"}}'])
+
+    class ReadsAnother(Acting):
+        async def reply(self, messages, **kw):
+            answer = await super().reply(messages, **kw)
+            if "A draft of your next response" not in str(messages[-1].get("content")):
+                return answer
+            return answer | {"tool_calls": [{"name": "shell", "arguments": json.dumps({"command": "cat tax.py"})}]}
+
+    corrected_twice(store)
+    lessons.edit(store, practice.lesson_signals(store)[0]["id"], "Read settings from configs/, not from the project root.")
+    writer = ReadsAnother(plain="cat app.toml", teacher=("cat configs/app.toml",))
+    writer.scene = STEPPED | {"files": [*STEPPED["files"], {"path": "configs/app.toml", "content": "port = 80\n"}], "right_steps": [
+        {"say": "", "tool": "shell", "args": args(command="cat configs/app.toml"), "output": ""}]}
+    asyncio.run(practice.write(store, writer, 1))
+    (row,) = practice.practice(store)
+    assert row["drop"] is None and row["sfd"]["dropped"] == "not at the step" and "stronger model" not in row["teacher_note"]

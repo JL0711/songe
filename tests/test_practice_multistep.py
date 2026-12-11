@@ -189,6 +189,20 @@ def test_the_step_the_lesson_is_about_is_recognised():
     assert not is_the_step(call("git status"), reply)
 
 
+def test_of_a_commit_that_stages_in_the_same_line_the_commit_is_the_step():
+    """`git add -A && git commit -m x` was due as "git add": a teacher that had
+    only staged its files was there, and one that ran `git commit -am x` not."""
+    from songe.practice.walk import due, is_the_step
+
+    call = lambda command: {"content": "", "tool_calls": [{"name": "bash", "arguments": json.dumps({"command": command})}]}  # noqa: E731
+    for command in ("git add -A && git commit -m x", "cd /w && git add tax.py; git status && git commit -m x"):
+        commit = {"tool": "shell", "args": args(command=command)}
+        assert due(commit) == "the `git commit` command"
+        assert is_the_step(call("git commit -am x"), commit) and is_the_step(call(command), commit)
+        assert not is_the_step(call("git add -A"), commit)
+    assert due({"tool": "shell", "args": args(command="git add -A && git status")}) == "the `git add` command"
+
+
 def test_the_teachers_note_carries_the_users_own_wording(store):
     from songe import lessons
 
@@ -594,6 +608,19 @@ def test_a_student_that_stops_where_the_step_is_due_is_compared(store):
     (row,) = acted(store, writer)
     assert row["why"].get("changes") != "not both at the step" and "changes" in writer.asked
     assert row["drop"] is None
+
+
+def test_a_student_with_no_text_and_no_call_is_compared_as_it_is(store, monkeypatch):
+    """A model that reasons until its tokens are used up: looking for its step
+    raised, and three such answers ended the night."""
+    class Silent(Acting):
+        async def reply(self, messages, **kw):
+            answer = await super().reply(messages, **kw)
+            return answer if answer["tool_calls"] else answer | {"content": ""}
+
+    monkeypatch.setattr(practice, "RETRY_WAITS", (0, 0))
+    (row,) = acted(store, Silent(plain=None))
+    assert row["drop"] == "changes" and row["why"]["changes"] == "not both at the step"
 
 
 def test_a_scene_whose_lesson_names_only_the_file_changed_is_walked_to_the_step_after_it(store):
