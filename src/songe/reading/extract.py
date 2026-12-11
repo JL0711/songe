@@ -322,6 +322,23 @@ class Session:
             signal["error"] = lesson["error"]
         self.signals.append(signal)
 
+    async def copies_examples(self):
+        """Whether the model answers the turn question with the question's own
+        examples where the message says something else (P.OTHER_WISHES); from
+        the cache after the first time. Live (2026-12-10, 60 conversations
+        with a standing rule each): 47 of qwen3:4b-instruct's 60 wishes held
+        one, "Answer in Chinese." most of all."""
+        for asked, did, message in P.OTHER_WISHES:
+            answer = await self.model.ask(
+                P.TURN.format(earlier=f"[U1] {asked}", steps=f'STEP 1: says "{did}"', message=message), P.TURN_SCHEMA, "turn"
+            )
+            if not isinstance(answer, dict) or "standing" not in answer:
+                return True  # no answer to go by: not believed for now
+            wish = str(answer.get("wish") or "")
+            if P.without_examples(wish, message) != wish:
+                return True
+        return False
+
     def complaint(self, parts, lo_item, hi_item):
         """The first of parts (feedback in words the user did not write) that
         says something is wrong, or None. One that repeats what the agent said
@@ -422,8 +439,10 @@ class Session:
                     P.TURN_SCHEMA,
                     "turn",
                 )
+                wish = " ".join(str((judged or {}).get("wish") or "").split())
+                copies = P.without_examples(wish, e["text"]) != wish and await self.copies_examples()
                 verdict, wish = ("task", "") if len(e["text"]) > P.TURN_CHARS else P.turn_verdict(
-                    judged, e["text"], earlier
+                    judged, e["text"], earlier, copies
                 )
                 # What the wish holds for, as the turn question read it
                 # ("emails", "commit messages"): the note says it (P.scoped).

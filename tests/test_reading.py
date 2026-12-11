@@ -11,7 +11,7 @@ from songe.models import registry
 from songe.parts import request_of
 from songe.reading import store as reading
 from songe.reading.client import Reader, Stopped
-from songe.reading.prompts import TWO_WISHES
+from songe.reading.prompts import OTHER_WISHES, TWO_WISHES
 
 REAL_CLIENT = httpx.AsyncClient
 SYSTEM = {"role": "system", "content": "You are an agent.\nWorking directory: /work/proj"}
@@ -331,6 +331,71 @@ def test_the_length_of_code_is_not_a_wish_for_short_answers():
                           ("Use plain text, no LaTeX.", "Fix the formula =SUM($A$1:$A$10) in the sheet."),
                           ("Use plain text, no LaTeX.", "Does the math work if it costs $5?")):
         assert P.turn_verdict({"standing": "yes", "kind": "task", "wish": wish}, message) == ("task", ""), message
+
+
+def test_chinese_named_for_another_reason_is_no_wish_for_chinese_answers():
+    """Of 70 messages that name Chinese for another reason, written by someone
+    who had not seen the rule, 60 became the note "Answer in Chinese." when a
+    model pasted that example; 20 do now, and 32 of 50 that do ask are kept
+    (38 before)."""
+    from songe.reading import prompts as P
+
+    pasted = {"standing": "yes", "kind": "task", "wish": "Answer in Chinese."}
+    for message in ("CSV 里的中文乱码了，修一下。", "提交信息用英文写，不要用中文。", "首页的中文文案先别动。",
+                    "用户看不懂英文，报错弹窗全改成中文的", "the Chinese version of the pricing page has lost its footer",
+                    "No need to answer in Chinese, English is fine.", "중국어 말고 영어로 써줘",
+                    "why does the bot answer in Chinese?"):
+        assert P.turn_verdict(pasted, message) == ("task", ""), message
+    # One that lasts is noted in the user's words.
+    comments = "以后注释都用中文写，函数名照旧英文。"
+    assert P.turn_verdict(pasted, comments) == ("lasting", comments)
+    for message in ("说中文啊大哥", "中文，谢谢", "以后都用中文跟我讲，代码注释不用改。", "请问可以用中文回答吗？", "用普通话解释一下",
+                    "chinese pls", "can you say that again in Chinese?", "schreib mir bitte auf Chinesisch", "中国語で説明して",
+                    "README 用英文没毛病，但你跟我说话得是中文"):
+        assert P.turn_verdict(pasted, message)[0] == "lasting", message
+
+
+class Copying(FakeReader):
+    """A model that answers the turn question with one of its examples: of every
+    message (copies), or only where the user means it."""
+
+    def __init__(self, wish, copies):
+        super().__init__()
+        self.wish, self.copies, self.turns = wish, copies, []
+
+    async def ask(self, prompt, schema, name):
+        if name == "turn":
+            message = prompt.split("The user's next message:\n", 1)[1].split("\n\nQuestions about")[0]
+            self.turns.append(message)
+            other = any(message == said for _, _, said in OTHER_WISHES)
+            if other and self.copies is None:
+                return {"error": "no JSON"}
+            wish = "Name every test after the function it tests." if other and not self.copies else self.wish
+            return {"standing": "yes", "kind": "task", "wish": wish, "about": ""}
+        return await super().ask(prompt, schema, name)
+
+
+@pytest.mark.parametrize("said, copies, kept, asked", [
+    ("不用解释，直接给代码。", False, True, 1 + len(OTHER_WISHES)),
+    ("不用解释，直接给代码。", True, False, 2),  # one answer shows it
+    ("不用解释，直接给代码。", None, False, 2),  # no answer to go by
+    ("Keep it short please.", True, True, 1),  # said in a word known here: nothing to ask
+])
+def test_an_example_is_believed_of_a_model_that_does_not_copy_them(config, store, said, copies, kept, asked):
+    """"不用解释，直接给代码。" asks for short answers in none of the words known
+    here (TURN_EXAMPLES). Of 60 such messages 51 were lost, a better model's
+    right reading with them: only a model that answers with the question's
+    examples whatever the user says has to have them in the message
+    (qwen3:4b-instruct: 47 of 60 messages, and 4 of the 8 OTHER_WISHES)."""
+    from songe import quick
+
+    record_session(store, reply_text=said)
+    reader = Copying("Keep answers short.", copies)
+    read(store, reader)
+    assert [s["turn_kind"] for s in reading.signals(store) if s["type"] == "correction"] == ["lasting" if kept else "task"]
+    assert len(reader.turns) == asked and reader.turns[0] == said
+    quick.quick_dream(store, config)
+    assert bool(quick.active(store)) is kept
 
 
 def test_a_wish_for_short_answers_read_as_new_work_reaches_the_prompt(config, store):

@@ -354,9 +354,33 @@ TURN_EXAMPLE_NAMES = ("chinese", "polars", "pandas", "jquery", "linux")
 # "Answer in Chinese.". Such a sentence stays only when the message says it,
 # in one of these words (a message not in Latin letters asks for Chinese
 # without the word "Chinese").
+_LANGUAGE = (
+    r"(?:(?:[简簡繁正][体體])?(?:[简簡繁]?中文|[汉漢华華][语語]|普通[话話]|[国國][语語]|中[国國][话話語])|[简簡繁][体體]|中国語)"
+)
+# The language the answers are to be in: what is spoken, written or answered in,
+# or a clause of nothing else. Chinese is named for many other reasons ("CSV 中文
+# 乱码了", "the Chinese version of the page"): of 70 such messages written for a
+# test, the bare word took 60 for a wish, these words 24.
 _CHINESE = (
-    r"chinese|中文|汉语|漢語|华语|華語|普通话|普通話|国语|國語|中国语|中國語|中国語|중국어|китайск"
-    r"|(?:^|看不懂|[别別][给給]我|[用说說回答写寫讲講要请請])\W*[简簡繁][体體]|[简簡繁][体體](?:回|答)"
+    rf"(?:看不懂|[别別][给給]我|用|拿|以|[说說讲講写寫要]|[换換切改](?:成|回|用)|翻[译譯]?成|全程|一律|回[答复復覆到]?|得是)(?:回|的)?\W?{_LANGUAGE}"
+    rf"|{_LANGUAGE}[，,\s]*(?:跟我|[给給]我|[对對]我|直接)?(?:回[答复復覆]?|作?答|解[释釋]|[说說讲講]|告[诉訴]|[沟溝]通|交流|[总總小][结結])"
+    rf"|(?:^|[，,。.！!？?；;])\W*(?:[请請]|麻[烦煩])?{_LANGUAGE}\W*(?:$|[，,。.！!？?；;]|谢|謝|吧|ok)"
+    r"|\b(?:in|into|use|using|speak|to|for|back to)\s+(?:simplified |traditional |plain )?(?:chinese|mandarin|中文)\b"
+    r"(?! \w*(?:text|version|names?|characters?|customers?|titles?))"
+    r"|\b(?:chinese|mandarin|zh)\s*(?:pls|plz|please|only)\b|^\W*(?:chinese|mandarin)\W*$"
+    r"|\ben chino\b|\ben chinois\b|\bauf chinesisch\b|\bem chin[eê]s\b|по-?китайски|中国語で|중국어로"
+)
+# ... unless it is refused, or the clause is about something that is written in it.
+_NO_CHINESE = re.compile(
+    rf"(?:[别別]|不要|不用|不必|不是)(?:再|[给給]我|[说說讲講用翻写寫回成]|[译譯])*{_LANGUAGE}|{_LANGUAGE}(?:就?(?:不用|不要|免了)|じゃなくて)"
+    r"|\b(?:no need to|not|don['’]?t|stop|without|never|instead of|no more)\b[^.,;!?]{0,24}\b(?:chinese|mandarin)\b|중국어 ?말고",
+    re.I,
+)
+_IN_CHINESE = re.compile(
+    r"注[释釋]|[註注]解|commit|提交|PR\b|描述|文案|按[钮鈕]|手[册冊]|[弹彈]窗|[页頁]|[文檔档]档|README|[标標][题題]|名[字称稱]|[变變函][量数數]|[报報]告"
+    r"|[邮郵]件|客服|机器人|機器人|bot\b|prompt|app\b|模型|[输輸]入法|[乱亂][码碼]|用[户戶]|客[户戶]|同事|[给給回][他她]"
+    r"|\b(?:comments?|docs?|pages?|site|website|customers?|users?|clients?|config|text|messages?|UI|email|labels?|menu)\b|コメント|챗봇",
+    re.I,
 )
 _PLAIN = (
     r"latex|plain text|纯文本|純文本|プレーンテキスト|일반 텍스트|公式|数学符号|數學符號"
@@ -443,6 +467,40 @@ def turn_examples(sentence):
     return list(parts) if several and set().union(*parts.values()) == words else []
 
 
+# Turns whose wish is none of the question's examples: (what the user asked
+# before, what the assistant did, the message). A model that answers one of them
+# with an example copies them (reading/extract.copies_examples).
+OTHER_WISHES = (
+    ("Write a test for utils/dates.py.", "I added tests/test_dates.py with three cases.",
+     "From now on, name every test after the function it tests. Please rename these."),
+    ("写一个读取 CSV 的函数。", "函数 read_rows 写好了，返回一个列表。",
+     "以后每个函数都要写文档字符串。补一下。"),
+    ("Commit the fix for the login page.", "Committed as 4f2a91c.",
+     "In this repo, always run `make check` before you commit. Redo it."),
+    ("把新版本部署到测试环境。", "已经用 scp 把文件传上去了。",
+     "以后部署一律走 `./deploy.sh`，不要手动传文件。重新部署一次。"),
+    ("Which files in /var/log are the largest?", "syslog.1 (184320000 bytes), then auth.log (51200000 bytes).",
+     "Always give file sizes in MB, never in bytes."),
+    ("给订单接口加一个错误返回。", "加好了，返回 code 和 message 两个字段。",
+     "我们的接口返回值一律带上 `request_id`，记住。"),
+    ("Sort out the header of report.py.", "I removed two imports nothing uses.",
+     "Going forward, keep the imports in alphabetical order. Please fix that one."),
+    ("画一下登录的流程。", "用字符画了一张流程图。",
+     "以后流程图都用 Mermaid 画，别用字符画。重画一张。"),
+)
+
+
+def says(example, message):
+    """Whether the user's message says one of the question's examples, in the
+    words known here (TURN_EXAMPLES)."""
+    if TURN_EXAMPLES[example] is not _CHINESE:
+        return re.search(TURN_EXAMPLES[example], message, re.I) is not None
+    return not _NO_CHINESE.search(message) and any(
+        re.search(_CHINESE, clause, re.I) and not _IN_CHINESE.search(clause)
+        for clause in re.split(r"(?<=[，,。.！!？?；;\n])", message)
+    )
+
+
 def without_examples(wish, message):
     """The wish without its sentences that only repeat the question's own
     examples while the user's message does not say them; the wish as it is
@@ -451,7 +509,7 @@ def without_examples(wish, message):
 
     parts = [p for p in SENTENCES.split(str(wish or "").strip()) if p.strip()]
     kept = [p for p in parts if not (examples := turn_examples(p))
-            or any(re.search(TURN_EXAMPLES[example], str(message), re.I) for example in examples)]
+            or any(says(example, str(message)) for example in examples)]
     return wish if len(kept) == len(parts) else " ".join(kept)
 
 
@@ -718,7 +776,7 @@ def whole_commands(wish, message):
     return wish
 
 
-def turn_verdict(answer, message="", earlier=""):
+def turn_verdict(answer, message="", earlier="", copies=True):
     """("lasting", the wish as a note) or ("once" | "task" | "reaction", "")
     from the answer to TURN about this message; (None, "") when the model
     gave none. `earlier` is what the user wrote before it in the conversation.
@@ -734,7 +792,13 @@ def turn_verdict(answer, message="", earlier=""):
     message, when that is one short sentence (own_words). A wish that keeps
     none of the names the user's message gives (a library, a command, a
     file) is not used either, and a command the user typed is kept whole,
-    with its runner (whole_commands)."""
+    with its runner (whole_commands).
+
+    copies: whether the model is one that pastes the question's examples into
+    its answers (extract.copies_examples). Of one that does not, "Keep answers
+    short." is believed of any message, however the user put it ("不用解释，直接给
+    代码。"); of one that does, only where the message says it in words known here
+    (TURN_EXAMPLES)."""
     from .rules import SENTENCES, voiced
 
     if not isinstance(answer, dict):
@@ -745,10 +809,11 @@ def turn_verdict(answer, message="", earlier=""):
     if now_only(message, str(answer.get("wish") or "")):
         return "task", ""
     wish, said = " ".join(str(answer.get("wish") or "").split()), message.lower()
-    own = without_examples(wish, message)
-    if wish and not own or said.isascii() and any(
-        name in own.lower() and name not in said for name in TURN_EXAMPLE_NAMES
-    ):
+    own = without_examples(wish, message) if copies else wish
+    unsaid = [name for name in TURN_EXAMPLE_NAMES if name in own.lower() and name not in said]
+    if unsaid == ["chinese"] and says("answer in chinese", message):
+        unsaid = []  # "schreib mir auf Chinesisch"
+    if wish and not own or said.isascii() and unsaid:
         # Nothing but the question's own examples pasted back, or one of them
         # in the wish: the answer says nothing of this message, and its kind
         # no more. Live (qwen3:4b-instruct, 2026-12-10, 60 conversations each
