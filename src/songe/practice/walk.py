@@ -141,18 +141,37 @@ def is_the_step(answer, intended):
     return name.lower() == tool.lower()
 
 
-# Words that run the program after them: pylint of "python -m pylint src".
-RUNNERS = {("python", "-m"), ("python3", "-m"), ("uv", "run"), ("poetry", "run"), ("pnpm", "exec"), ("npm", "exec")}
-PREFIXES = {"sudo", "env", "time", "npx", "uvx", "bunx"}
+# Words that run the program after them. A package runner is a program too:
+# "uv run pytest" runs uv and pytest; "python -m pylint src" only pylint.
+PREFIXES = {"sudo", "env", "time"}
+RUNNERS = {("uv", "run"), ("poetry", "run"), ("pnpm", "exec"), ("npm", "exec"), ("npx", ""), ("uvx", ""), ("bunx", "")}
+VERSIONED = {"python3": "python", "pip3": "pip"}
+# Programs and git subcommands that only look at something.
+LOOKS = {"cat", "ls", "head", "tail", "less", "more", "grep", "rg", "find", "fd", "ag", "wc", "tree", "stat"}
+GIT_LOOKS = {"status", "diff", "show", "log"}
 # Marked words that name nothing of a project.
 NOT_NAMES = {"e.g", "i.e", "etc", "vs"}
+# A program's name used as the ordinary word it is ("Make sure to run the
+# linter", "find the cause first"), and subcommands that are such words too.
+ORDINARY = re.compile(
+    r"\b(?:make|find|go|open|sort|test|touch|watch|just|which|less|more)\s+(?:sure|certain|out|an?|the|it|them|this"
+    r"|that|these|those|your|my|our|its|any|every|each|one|what|how)\b"
+)
+WORD_SUBS = {"add", "run", "show", "log", "status", "branch", "list", "help", "version", "info"}
+# A lesson about commits or branches: the commit at a scene's end is its step.
+COMMITTING = re.compile(
+    r"\bgit\b|\bcommit|\bpush|\bbranch|\bmerg(?:e|ing)|\brebas|\bsign(?:ed)?[ -]?off|\bmessages?\b|\bprs?\b"
+    r"|pull request|提交|推送|分支|合[并併]",
+    re.I,
+)
 
 
 def programs(command):
     """(program, subcommand) of each command of a shell line, the subcommand
     only for a family of commands (FAMILIES): ("ruff", "") of "ruff check
     src", ("git", "add") and ("git", "commit") of "git add -A && git commit
-    -m x", ("pylint", "") of "python -m pylint src"."""
+    -m x", ("pylint", "") of "python -m pylint src", ("uv", "run") and
+    ("pytest", "") of "uv run pytest"."""
     lexer = shlex.shlex(command or "", posix=True, punctuation_chars=True)
     lexer.whitespace_split = True
     try:
@@ -168,20 +187,30 @@ def programs(command):
     for words in parts:
         while words and (words[0] in PREFIXES or re.match(r"^\w+=", words[0])):
             words = words[1:]
-        if len(words) > 2 and (words[0], words[1]) in RUNNERS:
+        for runner in RUNNERS:
+            before = [word for word in runner if word]
+            if words[: len(before)] == before and len(words) > len(before):
+                out.append(runner)
+                words = words[len(before):]
+                while len(words) > 1 and words[0].startswith("-"):  # npx -y eslint
+                    words = words[1:]
+                break
+        if len(words) > 2 and words[0] in ("python", "python3") and words[1] == "-m":
             words = words[2:]
         if not words or words[0] == "cd":
             continue
         sub = next((w for w in words[1:] if not w.startswith("-")), "") if words[0] in FAMILIES else ""
-        out.append((words[0].lower(), sub.lower()))
+        out.append((VERSIONED.get(words[0].lower(), words[0].lower()), sub.lower()))
     return out
 
 
 def _named(lesson):
     """The words a lesson names, lowercased, without the marks around them:
     "Always use `ruff check`; never flake8." names ruff, check, flake8 and
-    the rest. Only words in Latin letters: in "以后用ruff检查" it names ruff."""
-    words = {w.strip(".,;:!?()[]{}'\"`") for w in re.findall(r"[A-Za-z0-9_./:@$<>*-]+", str(lesson or "").lower())}
+    the rest. Only words in Latin letters: in "以后用ruff检查" it names ruff.
+    "Make sure" names no make (ORDINARY)."""
+    text = ORDINARY.sub(" ", str(lesson or "").lower())
+    words = {w.strip(".,;:!?()[]{}'\"`") for w in re.findall(r"[A-Za-z0-9_./:@$<>*-]+", text)}
     words |= {w.rstrip("/").rsplit("/", 1)[-1] for w in words if "/" in w}  # ./scripts/dbctl names dbctl
     return {w for w in words if len(w) > 1}
 
@@ -199,6 +228,38 @@ def _same(word, named):
                for f in forms for w in named)
 
 
+def _sub_named(program, sub, lesson):
+    """Whether the lesson names this subcommand: checkout for "git switch, not
+    checkout", commit for one about commit messages; one that is an ordinary
+    word only after its program ("git add", not "always add the flags")."""
+    if sub in WORD_SUBS:
+        return bool(re.search(rf"\b{re.escape(program)}\s+{sub}\b", str(lesson or "").lower(), re.A))
+    return bool(sub) and _same(sub, _named(lesson))
+
+
+def _command(step):
+    """A shell step's command, whatever the agent calls that argument; "" for
+    any other step."""
+    return first(step.get("args") or {}, "command", "cmd", "script", "code") if is_shell(step.get("tool")) else ""
+
+
+def _reply(step):
+    return not isinstance(step, dict) or str(step.get("tool") or "").strip().lower() in ("", "none", "null")
+
+
+def _looks(step):
+    """Whether a step only looks at something: a file read, a search, cat,
+    git diff. Not a command that writes what it reads (cat > file <<EOF)."""
+    command = _command(step)
+    if not command:
+        return bool(re.search(r"read|view|grep|glob|search|list|^ls$", str(step.get("tool") or "").strip().lower()))
+    ran = programs(command)
+    return bool(ran) and not re.search(r"(?<![\d&])>", command) and all(
+        p in LOOKS or (p == "git" and sub in GIT_LOOKS) or (p == "sed" and not re.search(r"\s-\w*i", command))
+        for p, sub in ran
+    )
+
+
 def _target(step):
     """What a step works on, lowercased: its arguments, without a commit
     message (any words at all can be in one)."""
@@ -208,26 +269,20 @@ def _target(step):
 
 
 def names(step, lesson):
-    """How surely a right step does what its lesson names: 2 when it runs a
-    program the lesson names (ruff for "Always use ruff check for linting",
-    npm for "never npm"), reads or writes a file it names (a Dockerfile) or
+    """How surely a step does what its lesson names: 3 when it runs a program
+    the lesson names (ruff for "Always use ruff check for linting", npm for
+    "never npm"); 2 when it reads or writes a file it names (a Dockerfile) or
     works on a path or value of it (configs/ in "Use configs/<file> for
     configuration reads", FF_ in a search); 1 when only a subcommand of a
-    family is named (git commit for a lesson about commit messages: "add" of
-    "always add the flags" is a word too); 0 otherwise, and for a reply."""
-    if not isinstance(step, dict):
+    family is named (git commit for a lesson about commit messages); 0
+    otherwise, and for a reply."""
+    named = _named(lesson)
+    if _reply(step) or not named:
         return 0
-    named, args, tool = _named(lesson), step.get("args") or {}, str(step.get("tool") or "").strip()
-    if not named or tool.lower() in ("", "none", "null"):
-        return 0
-    level = 0
-    if is_shell(tool):
-        for program, sub in programs(first(args, "command", "code")):
-            if _same(program, named):
-                return 2
-            if sub and _same(sub, named):
-                level = 1
-    path = first(args, "path")
+    ran = programs(_command(step))
+    if any(_same(program, named) for program, _ in ran):
+        return 3
+    path = first(step.get("args") or {}, "path", "filePath", "file_path", "filename", "file")
     if path and _same(path, named):
         return 2
     # A name with a mark in it ("configs/", "./scripts/dbctl", "FF_", "re.VERBOSE"),
@@ -235,21 +290,40 @@ def names(step, lesson):
     marked = {re.split(r"[<*]", w)[0] for w in named if re.search(r"[./_:@$<>*-]|\d", w) and not w.isdigit()}
     marked = {w for w in marked if len(w.strip("./_:-")) > 1 and w.strip(".") not in NOT_NAMES}
     target = _target(step)
-    return 2 if target and any(w in target for w in marked) else level
+    if target and any(w in target for w in marked):
+        return 2
+    return int(any(_sub_named(program, sub, lesson) for program, sub in ran))
 
 
 def where_due(answer, intended, lesson):
     """Whether an answer given where the scene's step is due says how it does
     that step: it takes the step (is_the_step), it does what the lesson
-    names another way (flake8 for "Always use ruff check; never flake8"),
-    or it ends its turn there with a reply and no step. Only a call to
-    something else (git status, a look at a file) is still looking around."""
+    names another way (flake8 for "Always use ruff check; never flake8"), or
+    it ends its turn there with a reply and no step. Only a call to something
+    else (git status, a look at a file) is still looking around, also when
+    the lesson names what it calls: "use git commit -s" names git, "after
+    changing src/, run the tests" a file of src/."""
     if is_the_step(answer, intended):
         return True
     calls = answer.get("tool_calls") or []
     if not calls:
         return bool(str(answer.get("content") or "").strip())
-    return names({"tool": calls[0].get("name") or "", "args": arguments(calls[0])}, lesson) > 0
+    step = {"tool": calls[0].get("name") or "", "args": arguments(calls[0])}
+    ran, right = programs(_command(step)), programs(_command(intended))
+    if not _looks(step) and set(ran) & set(right):
+        return True  # the same command without its runner: `pytest` where `uv run pytest` is due
+    mine, theirs = {program for program, _ in ran}, {program for program, _ in right}
+    same = mine & theirs & FAMILIES
+    if same:
+        # The same program for something else: the step only where the lesson
+        # names that (checkout for "git switch, not checkout"), or the runner
+        # it is due with is missing (`python app.py` for "through uv run").
+        return (
+            bool({program for program, _ in RUNNERS} & (theirs - mine))
+            or any(_sub_named(program, sub, lesson) for program, sub in ran)
+            or any(_same(program, _named(lesson)) for program in mine - same)
+        )
+    return names(step, lesson) > 0 and (_looks(intended) or not _looks(step))
 
 
 def _empty(step):
@@ -259,7 +333,7 @@ def _empty(step):
     if not isinstance(step, dict):
         return True
     tool = str(step.get("tool") or "").strip()
-    if tool.lower() in ("", "none", "null"):
+    if _reply(step):
         return not str(step.get("say") or "").strip()
     needs = is_shell(tool) or is_write(tool) or tool.lower() in (*READS, "execute")
     return needs and not any(str(v).strip() for v in (step.get("args") or {}).values())
@@ -276,23 +350,34 @@ def to_lesson_step(scene, lesson):
     last step, the teacher reached it in none, and none of the 24 scenes for
     the five tool rules was kept. So empty steps at the end are cut, and when
     the last step is a call that does nothing the lesson names (names) and an
-    earlier one surely does, the steps after that one are. A scene ending in
-    a reply is left as it is (the reply may be what its lesson is about), as
-    is one whose last step does what the lesson names, or none does."""
+    earlier one runs a program it names, the steps after the last one that
+    does are. A file or a path the lesson names can be only when its step is
+    due ("After changing anything in src/, run the test suite": the step is
+    the `pytest -q` after that write), so only the commit is cut after one
+    (git steps), unless the lesson is about committing. A scene ending in a
+    reply is left as it is (the reply may be what its lesson is about), as is
+    one whose last step does what the lesson names, or none does."""
     right = scene.get("right_steps") if isinstance(scene, dict) else None
     if not isinstance(right, list) or not right:
         return scene, 0
     steps = list(right)
     while len(steps) > 1 and _empty(steps[-1]):
         steps.pop()
-    last = steps[-1]
-    call = isinstance(last, dict) and str(last.get("tool") or "").strip().lower() not in ("", "none", "null")
-    if call and not names(last, lesson):
-        at = next((i for i in range(len(steps) - 2, -1, -1) if names(steps[i], lesson) == 2), None)
-        if at is not None:
-            steps = steps[: at + 1]
+    level = [names(step, lesson) for step in steps]
+    if not _reply(steps[-1]) and not level[-1] and max(level) > 1:
+        end = max(i for i, found in enumerate(level) if found > 1) + 1
+        if 3 in level:
+            steps = steps[:end]
+        elif not COMMITTING.search(str(lesson or "")):
+            while len(steps) > end and (_empty(steps[-1]) or _reply(steps[-1]) or _only_git(steps[-1])):
+                steps.pop()
     cut = len(right) - len(steps)
     return (scene | {"right_steps": steps}, cut) if cut else (scene, 0)
+
+
+def _only_git(step):
+    ran = programs(_command(step))
+    return bool(ran) and all(program in ("git", "gh") for program, _ in ran)
 
 
 async def simulated(reader, messages, files, command):

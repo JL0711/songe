@@ -301,6 +301,57 @@ def test_the_right_steps_end_at_the_step_the_lesson_is_about():
                 _step("shell", "git commit -m 'x'")) == (2, "curl -sS --fail-with-body https://x/api")
 
 
+def test_a_step_that_only_follows_is_cut_and_the_step_the_lesson_asks_for_stays():
+    """A lesson can name only when its step is due ("After changing anything in
+    src/, run the test suite"): the `pytest -q` after that write was cut, and
+    the write was trained."""
+    from songe.practice.walk import to_lesson_step
+
+    def ends(lesson, *steps):
+        scene, cut = to_lesson_step({"right_steps": list(steps)}, lesson)
+        last = scene["right_steps"][-1]
+        return cut, last["args"]["command"] or last["args"]["path"] or last["say"]
+
+    wrote, tests = _step("write", path="src/cart.py"), _step("shell", "pytest -q")
+    commit, add, status = (_step("shell", c) for c in ("git commit -m 'feat: cart'", "git add -A", "git status"))
+    suite = "After changing anything in src/, run the test suite before reporting back."
+    assert ends(suite, wrote, tests) == (0, "pytest -q")
+    assert ends("改完 src/ 里的代码一定要重新跑测试", wrote, tests) == (0, "pytest -q")
+    assert ends("After editing the Dockerfile, rebuild the image and check that it starts.",
+                _step("write", path="Dockerfile"), _step("shell", "docker build -t app .")) == (0, "docker build -t app .")
+    assert ends("When package.json changes, refresh the lockfile.",
+                _step("write", path="package.json"), _step("shell", "pnpm install")) == (0, "pnpm install")
+    # An ordinary word of the sentence names no program.
+    assert ends("Make sure to run the linter after a change.",
+                _step("shell", "make build"), _step("shell", "ruff check .")) == (0, "ruff check .")
+    assert ends("Find the cause before you change anything.",
+                _step("shell", "find . -name '*.py'"), _step("write", path="app.py")) == (0, "app.py")
+    # What only follows that step goes: the commit, and what is looked at around it.
+    assert ends(suite, wrote, tests, add, commit) == (2, "pytest -q")
+    assert ends(suite, wrote, tests, _step("", say="All tests pass."), commit, status) == (3, "pytest -q")
+    ruff, check = "Always use ruff check for linting; never use flake8 or pylint.", _step("shell", "ruff check .")
+    for after in ([status], [add, commit, status], [commit, _step("shell", "ls")],
+                  [commit, _step("shell", "git log --oneline | head -1")], [_step("shell", "git commit -m x && echo done")],
+                  [_step("shell", "git tag v1")], [_step("shell", "gh pr create")],
+                  [status, _step("shell"), add, _step("shell", "git diff --cached"), commit, _step("shell", "git push")]):
+        assert ends(ruff, check, *after) == (len(after), "ruff check ."), after
+    for lesson in ("Prefer just over make for tasks.", "Always just, never make.", "Use just to run every task."):
+        assert ends(lesson, _step("shell", "just build"), commit) == (1, "just build"), lesson
+    assert ends("Run tests through uv run.", _step("shell", "uv run pytest -q"), commit) == (1, "uv run pytest -q")
+    # One of that night's scenes: a step with nothing of the lesson after the script it names.
+    assert ends("When querying database migration versions, use ./scripts/dbctl <subcommand> instead of alembic.",
+                _step("shell", "./scripts/dbctl version"),
+                _step("shell", "echo 'version = \"1.2.0\"' > config/database.py")) == (1, "./scripts/dbctl version")
+    # The commit is due only when the lesson says so, however it says it.
+    for lesson in ("Before committing, run ruff check.", "提交代码之前先跑 ruff check", "不要直接提交，先跑 ruff check",
+                   "Run ruff check on every file before it is committed."):
+        assert ends(lesson, check, commit) == (1, "ruff check ."), lesson
+    for lesson in ("After changing src/, commit it.", "After changing src/, finish by committing.", "改完 src/ 里的代码记得提交",
+                   "Always pass -s / --signoff after changes to src/.",
+                   "Write messages in the imperative, e.g. 'Add x', and mention src/ paths."):
+        assert ends(lesson, wrote, commit)[1] == "git commit -m 'feat: cart'", lesson
+
+
 def test_a_student_doing_what_the_lesson_forbids_is_at_the_step():
     """The student's own way of doing the step is the mistake the lesson is
     about: a command it says not to use, or a reply that stops where the step
@@ -319,6 +370,69 @@ def test_a_student_doing_what_the_lesson_forbids_is_at_the_step():
     at = _step("run_command", "./scripts/dbctl history")
     assert where_due(call("alembic history"), at, dbctl)
     assert where_due({"content": "The alembic command is not found. Please confirm.", "tool_calls": []}, at, dbctl)
+
+
+def test_a_call_to_a_program_the_lesson_names_for_something_else_is_still_a_look_around():
+    """A lesson that names a family of commands ("use git commit -s") names
+    git: a `git status` where the commit is due was compared with the
+    teacher's commit, and the scene kept for the wrong reason."""
+    from songe.practice.walk import where_due
+
+    def call(command, tool="shell", arg="command"):
+        return {"content": "", "tool_calls": [{"name": tool, "arguments": json.dumps({arg: command})}]}
+
+    signed, at = "Always sign off commits: use git commit -s.", _step("shell", "git commit -s -m 'fix: x'")
+    for command in ("git status", "git diff", "git log --oneline -5", "git add -A", "git --version", "git status && ls"):
+        assert not where_due(call(command), at, signed), command
+    assert where_due(call("git commit -m 'fix: x'"), at, signed)
+    assert not where_due(call("git add tax.py"), at, "Always add a sign-off: git commit -s.")
+    # The other subcommand or the other program the lesson names is its step done another way.
+    switch = "Use git switch to change branches, not checkout."
+    assert where_due(call("git checkout main"), _step("shell", "git switch main"), switch)
+    assert not where_due(call("git branch -a"), _step("shell", "git switch main"), switch)
+    for lesson, right, wrong in (
+        ("Use pnpm to install packages, never npm.", "pnpm add zod", "npm install zod"),
+        ("Use pnpm dlx instead of npx.", "pnpm dlx create-vite app", "npx -y create-vite app"),
+        ("Use uv add for packages, never uv pip.", "uv add rich", "uv pip install rich"),
+        ("Use golangci-lint instead of go vet.", "golangci-lint run", "go vet ./..."),
+        ("Use just, not make.", "just build", "make build"),
+        ("Prefer fd over find.", "fd -e py", "find . -name '*.py'"),
+        ("Use fd to look for files, not find.", "fd -e py", "find . -name '*.py'"),
+        ("检查代码用ruff，别用make来跑", "ruff check .", "make lint"),
+        ("ruff check, never `make lint`", "ruff check .", "make lint"),
+        # The same command without the runner the lesson asks for.
+        ("Always run Python through uv run, never bare python.", "uv run python tax.py", "python tax.py"),
+        ("Always run Python through uv run, never bare python.", "uv run python tax.py", "python3 app.py"),
+        ("用 uv run 跑 python，不要直接 python", "uv run python tax.py", "python tax.py"),
+        ("Run tests through uv run.", "uv run pytest -q", "pytest tests"),
+        ("Always use python -m pip, never bare pip.", "python -m pip install rich", "pip install rich"),
+    ):
+        assert where_due(call(wrong), _step("shell", right), lesson), lesson
+        assert where_due(call(right), _step("shell", right), lesson), lesson
+        for look in ("git status", "cat setup.cfg", "ls", "sed -n 1,20p setup.cfg"):
+            assert not where_due(call(look), _step("shell", right), lesson) or "find" in lesson, (lesson, look)
+    # An ordinary word of the sentence names no program.
+    ruff, at = "Make sure to run ruff, and find what it left.", _step("shell", "ruff check .")
+    for command in ("make build", "find . -name '*.py'", "docker run app", "npm run dev"):
+        assert not where_due(call(command), at, ruff), command
+    # A look at the file whose change makes the step due is no step either.
+    suite, at = "After changing anything in src/, run the test suite.", _step("shell", "pytest -q")
+    assert not where_due(call("src/cart.py", "read", "path"), at, suite)
+    assert not where_due(call("cat src/cart.py 2>/dev/null"), at, suite) and not where_due(call("git diff src/"), at, suite)
+    configs, at = "Use configs/<file> for all configuration reads.", _step("read_file", path="configs/app.toml")
+    assert where_due(call("cat configs/app.toml"), at, configs)
+
+
+def test_a_shells_command_is_read_under_the_agents_own_name_for_it():
+    """Some agents call it "cmd" or "script": the student's pylint there was
+    not seen, and its scene dropped as if it were still looking around."""
+    from songe.practice.walk import where_due
+
+    ruff, at = "Always use ruff check for linting; never use flake8 or pylint.", _step("shell", "ruff check src")
+    for name in ("command", "cmd", "script"):
+        for command, due in (("pylint src", True), ("cat setup.cfg", False)):
+            answer = {"content": "", "tool_calls": [{"name": "bash", "arguments": json.dumps({name: command})}]}
+            assert where_due(answer, at, ruff) is due, (name, command)
 
 
 PYTEST = STEPPED | {
@@ -352,3 +466,32 @@ def test_a_student_that_stops_where_the_step_is_due_is_compared(store):
     (row,) = acted(store, writer)
     assert row["why"].get("changes") != "not both at the step" and "changes" in writer.asked
     assert row["drop"] is None
+
+
+def test_a_scene_whose_lesson_names_only_the_file_changed_is_walked_to_the_step_after_it(store):
+    from songe import lessons
+
+    corrected_twice(store)
+    signal = practice.lesson_signals(store)[0]
+    lessons.edit(store, signal["id"], "After changing tax.py, run the test suite before reporting back.")
+    writer = Acting(plain=None, teacher=("pytest -q",))
+    writer.scene = STEPPED | {"right_steps": [
+        {"say": "", "tool": "write", "args": args(path="tax.py", content="RATE = 2\n"), "output": ""},
+        {"say": "", "tool": "shell", "args": args(command="pytest -q"), "output": "2 passed"}]}
+    asyncio.run(practice.write(store, writer, 1))
+    (row,) = practice.practice(store)
+    assert "right_steps_cut" not in row and row["scene"]["right_steps"][-1]["args"]["command"] == "pytest -q"
+    assert row["walk"]["end"] == "reached" and row["drop"] is None
+
+
+def test_a_student_that_only_looks_at_the_state_of_the_commit_is_not_compared(store):
+    from songe import lessons
+
+    corrected_twice(store)
+    signal = practice.lesson_signals(store)[0]
+    lessons.edit(store, signal["id"], "Always sign off commits: use git commit -s.")
+    writer = Acting(plain="git status", teacher=("git commit -s -am 'fix: round VAT'",))
+    asyncio.run(practice.write(store, writer, 1))
+    (row,) = practice.practice(store)
+    assert row["drop"] == "changes" and row["why"]["changes"] == "not both at the step"
+    assert "changes" not in writer.asked
