@@ -139,11 +139,16 @@ def related(a, b):
 
     When both name a language, one language is in both. When either names
     code (code_names), the other says that name or a word of it
-    ("ENTRYPOINT/CMD" and "CMD or ENTRYPOINT"); one that names no code may
-    say three other words of it instead ("Use the configured directory for
-    configuration files." and "Read configuration files from the configs/
-    directory."). Notes that name neither are for the model to tell ("Use
-    metric units." and "Use Celsius, not Fahrenheit.").
+    ("ENTRYPOINT/CMD" and "CMD or ENTRYPOINT", "tests/" and "the test
+    folder"); one that names no code may say three other words of it instead
+    ("Use the configured directory for configuration files." and "Read
+    configuration files from the configs/ directory."), or, with the names
+    left out, two when they are half of the shorter note ("数据库迁移都用
+    scripts/dbctl。" and "迁移数据库时用我们自己的脚本。") and one when it is all
+    there is of it. Notes that name neither are for the model to tell ("Use
+    metric units." and "Use Celsius, not Fahrenheit."). A flag of one letter
+    is a name nobody says in words: one word of its note is enough ("pytest
+    -q" and "pytest, quiet mode").
 
     Live (qwen3:4b-instruct, 2026-12-10): asked both ways round, the model
     folded 14 notes into 9 places, and 4 of the places then stood for two
@@ -157,19 +162,71 @@ def related(a, b):
     if ga and gb and not ga & gb:
         return False
     na, nb = code_names(la), code_names(lb)
-    names = na | nb | {w for name in na | nb for w in re.split(r"[^a-z0-9]+", name) if len(w) > 1}
-    return (
-        not names
-        or any(said_in(w, la) and said_in(w, lb) for w in names)
-        or not (na and nb) and len(content_words(la) & content_words(lb)) >= 3
-    )
+    flags = {name for name in na | nb if re.fullmatch("-[a-z]", name)}
+    na, nb = na - flags, nb - flags
+    parts = {w for name in na | nb for w in re.split(r"[^a-z0-9]+", name) if len(w) > 1}
+    for name in na | nb | parts:
+        if said_in(name, la) and said_in(name, lb):
+            return True
+    for part in parts:  # tests of "tests/", and "the test folder"
+        one, many = stem(part), stem(part) + "s"
+        if all(said_in(one, text) or said_in(many, text) for text in (la, lb)):
+            return True
+    if na and nb:
+        return False
+    chinese = min(shared_pairs(la, lb), shared_pairs(lb, la))
+    wa, wb = content_words(la), content_words(lb)
+    if not na and not nb:
+        return not flags or bool(wa & wb) or chinese > 0
+    if len(wa & wb) + chinese >= 3:
+        return True
+    # A language is in many rules: it does not tell that two are one. The
+    # words of a name are only in the note that has it.
+    stems = {stem(w) for w in parts}
+    wa, wb = ({w for w in words - LANGUAGES if stem(w) not in stems} for words in (wa, wb))
+    shared, shorter = len(wa & wb) + chinese, min(len(wa) + pairs_in(la), len(wb) + pairs_in(lb))
+    return 2 * shared >= shorter if shared > 1 else shared == shorter == 1
 
 
 def said_in(word, text):
     """Whether text holds word (a name of code, in Latin letters) as a word
     of its own, not inside a longer one; Chinese around it is no part of it
-    ("直接读configs/目录")."""
-    return re.search(rf"(?<![A-Za-z0-9_-]){re.escape(word)}(?![A-Za-z0-9_-])", text) is not None
+    ("直接读configs/目录"), nor is the mark a prefix ends on ("ff" in "FF_")."""
+    return re.search(rf"(?<![A-Za-z0-9_-]){re.escape(word)}(?![_-]*[A-Za-z0-9])", text) is not None
+
+
+# Chinese has no spaces between its words, and most words are two characters:
+# pairs of them stand for the words two notes share. The words every rule is
+# built from are left out, as rules.FRAME leaves them out in English.
+CHINESE_FRAME = re.compile(
+    "[以今][后後]|一律|[这這][个個里裡]|[项項]目|[仓倉][库庫]|我[们們]|自己|所有|全部|每[次个個]|必[须須]|直接|[记記]住|[规規]定"
+    "|不[要用能]|[要别別都改使]用|[的了都把和或在从從也就]"
+)
+
+
+def chinese_runs(text):
+    """The unbroken stretches of Chinese of a note, CHINESE_FRAME left out."""
+    return re.findall(r"[\u3400-\u9fff]{2,}", CHINESE_FRAME.sub(" ", text))
+
+
+def pairs_in(text):
+    """How many words of two characters the Chinese of a note makes."""
+    return sum(len(run) // 2 for run in chinese_runs(text))
+
+
+def shared_pairs(a, b):
+    """How many different pairs of characters of a are in b too, none of them
+    overlapping: "配置文件" is two words, not three."""
+    theirs = {run[i : i + 2] for run in chinese_runs(b) for i in range(len(run) - 1)}
+    found = set()
+    for run in chinese_runs(a):
+        i = 0
+        while i < len(run) - 1:
+            pair = run[i : i + 2]
+            if pair in theirs:
+                found.add(pair)
+            i += 2 if pair in theirs else 1
+    return len(found)
 
 
 def clipped(text, limit):
@@ -633,8 +690,13 @@ def shorten(text):
 def trimmed(text):
     """text without the marks it ends on, but with the dash of a name in it:
     "Prefix every CSS class name with tw-." was a note "... with tw." (live,
-    qwen3:4b-instruct, 2026-12-10). A dash after a space is a mark."""
-    return re.sub(r"(?:[\s,.:]|(?<![\w-])-)+$", "", text)
+    qwen3:4b-instruct, 2026-12-10). A dash after a space is a mark. Read from
+    the end: a pattern tries each dot of a long run anew (14 s for 20,000)."""
+    end = len(text)
+    while end and (text[end - 1] in ",.:" or text[end - 1].isspace()
+                   or text[end - 1] == "-" and not re.match(r"[\w-]", text[end - 2 : end - 1])):
+        end -= 1
+    return text[:end]
 
 
 def tidy(text):

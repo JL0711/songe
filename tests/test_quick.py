@@ -1,5 +1,6 @@
 import asyncio
 import json
+import time
 
 import pytest
 
@@ -461,6 +462,30 @@ def test_long_lessons_are_trimmed_to_their_core():
                       "before proceeding with edits.") == "Always validate syntax and file integrity."
     short = "Run shell commands with the shell tool."
     assert quick.tidy(short) == short and quick.tidy(quick.tidy(short)) == short
+
+
+def test_a_note_is_not_cut_inside_a_quotation():
+    for note in ("每次回复开头都说“好的！主人”，然后再回答问题。", "报错时先写「出错了。别慌」再给出修复步骤。",
+                 '每次改完都说一句"搞定！谢谢主人"。', "每次改完都说一句'搞定！谢谢主人'。", "每次都说‘好的！主人’然后再回答。",
+                 "每次改完都写【完成！谢谢】再结束。", "标题用《你好！世界》这种格式。", "提交信息写（修复！原因）这种格式。"):
+        assert quick.tidy(note) == note
+    # After the quotation a sentence ends as before.
+    assert quick.tidy("每次回复开头都说“好的！主人”。然后再回答问题。") == "每次回复开头都说“好的！主人”。"
+    assert quick.tidy("每次回复都用中文。开头说“好的！”") == "每次回复都用中文。"
+    # A mark that opens after it, an apostrophe and "1）" close nothing.
+    for after in ('写"好的"两个字。', "don’t 之类的缩写不要用。", "1）改代码 2）提交", "（谢谢）", "谢谢:)"):
+        assert quick.tidy("以后每次回复都用中文。" + after) == "以后每次回复都用中文。", after
+
+
+def test_a_long_run_of_dots_is_trimmed_in_no_time():
+    runaway = "a" + "." * 20_000 + "x"
+    start = time.perf_counter()
+    assert quick.trimmed(runaway) == runaway
+    assert quick.trimmed(runaway + "." * 20_000) == runaway
+    assert time.perf_counter() - start < 1  # 14 s when each dot was tried anew
+    for text, kept in (("with tw-.", "with tw-"), ("no comments - ", "no comments"), ("a ,.: ", "a"),
+                       ("- ", ""), ("", ""), ("--", "--")):
+        assert quick.trimmed(text) == kept, text
 
 
 def test_the_short_form_from_reading_is_preferred(config, store):
@@ -1248,6 +1273,47 @@ def test_a_note_naming_code_or_a_language_is_offered_only_a_place_that_names_it_
     noted(store, "q1", "b", quotes, revision=2)
     reader = Folding(same={quotes: [1]}, one_wish={(js, quotes)})
     assert asyncio.run(reading.fold_same(store, reader)) == 0 and reader.listed == [] and reader.pairs == []
+
+
+def test_a_wish_said_once_in_two_conversations_meets_when_only_one_names_code(config, store):
+    """A word in Chinese had no letters to compare, so a note that named code
+    was never offered with one in Chinese that did not, and a change wanted
+    once in each of two conversations never became a note."""
+    one = [
+        ("读取配置文件一律去 configs/ 目录。", "配置文件都从配置目录读取，不要在根目录找。"),
+        ("数据库迁移都用 scripts/dbctl。", "迁移数据库时用我们自己的脚本。"),
+        ("Prefix feature flags with FF_.", "Flag names start with FF."),
+        ("Run tests with pytest -q.", "Always use pytest, quiet mode."),
+        ("Put tests in tests/.", "Keep test files in the test folder."),
+        ("Read config from configs/.", "Config lives in the config folder."),
+        ("报错信息写到 errors.log。", "报错信息要记到日志里。"),
+        ("部署都走 deploy/prod.sh。", "部署时用部署脚本，别手动。"),
+    ]
+    for a, b in one:
+        assert quick.related(a, b) and quick.related(b, a), a
+    # The words every rule has, one shared word, or a word of a longer name
+    # do not make two rules one.
+    for a, b in [
+        ("以后这个项目所有正则一律加 re.VERBOSE。", "以后这个项目所有表格一律用 Markdown。"),
+        ("读取配置文件一律去 configs/ 目录。", "代码文件里不要写中文注释。"),
+        ("数据库迁移都用 scripts/dbctl。", "数据库密码不要写进日志。"),
+        ("Start every Python code block with from __future__ import annotations.",
+         "Use single quotes in all future Python answers."),
+        ("Prefix every CSS class name with tw-.", "Pass -sS and --fail-with-body to curl."),
+        # A flag of one letter is a name too: something else has to be shared.
+        ("Use grep -r to search.", "Answer in Chinese."), ("Run pytest with -q.", "Prefer tabs, not spaces."),
+        ("删除文件用 rm -i。", "回答用中文。"), ("Use pytest -q.", "Use npm run lint -s."),
+    ]:
+        assert not quick.related(a, b) and not quick.related(b, a), a
+    for n, (a, b) in enumerate(one[:2]):
+        noted(store, f"a{n}", f"a{n}", a, revision=2 * n + 1, turn="once")
+        noted(store, f"b{n}", f"b{n}", b, revision=2 * n + 2, turn="once")
+    quick.quick_dream(store, config)
+    assert quick.active(store) == []
+    reader = Folding(same={one[0][1]: [1], one[1][1]: [2]}, one_wish=set(one))
+    assert asyncio.run(reading.fold_same(store, reader)) == 2
+    quick.quick_dream(store, config)
+    assert {lesson["text"] for lesson in quick.active(store)} == {f"{b} {a}" for a, b in one[:2]}
 
 
 def test_a_wording_is_shown_once_in_the_prompt(config, store):
