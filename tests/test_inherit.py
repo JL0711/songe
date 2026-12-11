@@ -457,6 +457,7 @@ async def test_the_check_keeps_its_evidence_for_the_panel_and_forget_deletes_it(
 
 def test_what_the_judge_found_in_one_word():
     assert inherit.judged({"changes": "same"}) == "same"
+    assert inherit.judged({"changes": "what the lesson names"}) == "with"  # no judge needed
     assert inherit.judged({"changes": ["both", "both"]}) == "both"
     assert inherit.judged({"changes": ["before", "both"]}) == "without"
     assert inherit.judged({"changes": ["after", "both"]}) == "with"

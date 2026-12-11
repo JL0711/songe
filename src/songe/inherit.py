@@ -340,6 +340,8 @@ def judged(why):
     picks = why.get("changes")
     if picks == "same":
         return "same"
+    if picks == "what the lesson names":
+        return "with"  # kept without the judge: only that answer does it
     if not isinstance(picks, list):
         return "unsure"
     if "after" in picks and "before" not in picks:
