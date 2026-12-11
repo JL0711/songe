@@ -356,7 +356,7 @@ def run(
             raise ValueError("Calibration is required before training")
         from .calibration_state import needs_growth
 
-        if needs_growth(config, store):
+        if needs_growth(config, store, freed=False):
             return info | {"reason": "Waiting for calibration growth"}
         if sizing:
             from .calibration_state import smallest_pending

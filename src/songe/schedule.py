@@ -779,20 +779,29 @@ class Scheduler:
     def note_fit_wait(self, sample, needed):
         """A pressed Deep Dream that waits for memory before training starts
         (live: "needs 13.2 GB, 9.6 GB free", nothing on the page): kept for
-        the page, and ended with a note after FIT_WAIT_SECONDS."""
+        the page, and ended with a note after FIT_WAIT_SECONDS. No system
+        memory would do (needed is None) when it is the graphics card that is
+        full: both then say so."""
+        from .sleep.sizing import card_short
+
         if not self.store.get("requested_sleep"):
             return
         now = time.time()
+        card = needed is None and card_short(
+            self.config, self.store.get("calibration") or {}, sample, self.pressure_history.data)
         wait = (self.store.get("fit_wait") or {"since": now}) | {
-            "available": sample.available, "needed": needed, "total": sample.total, "at": now}
+            "available": sample.available, "needed": needed, "total": sample.total, "at": now,
+            "card": [sum(a.memory_free for a in sample.vram), sum(a.memory_total for a in sample.vram)] if card else None}
         if now - wait["since"] > FIT_WAIT_SECONDS:
             from .practice.store import counts
+            from .wording import DEVICE_FULL
 
             self.store.set("fit_wait", None)
             self.store.set("requested_sleep", False)
             self.store.set("requested_model", None)
             self.store.set("dream_stopped", {"kind": "deep", "at": now, "reason": "training",
-                                             "detail": "Waiting for memory", "kept": counts(self.store)["kept"]})
+                                             "detail": DEVICE_FULL if card else "Waiting for memory",
+                                             "kept": counts(self.store)["kept"]})
             return
         self.store.set("fit_wait", wait)
 
@@ -2908,10 +2917,12 @@ class ModelScheduler(Scheduler):
         that reached this machine's edge is the measurement's answer, not a
         crowded machine (as in carry_on); one that only waited, before it
         loaded anything, reached none. Any other end clears the hold."""
+        from .sleep.calibrate import full_card
         from .sleep.calibration_state import can_train
 
         learner = self.installation_store.scoped(model)
-        rule = ((learner.get("last_memory_stop") or {}).get("stop_reason") or {}).get("rule")
+        reason = (learner.get("last_memory_stop") or {}).get("stop_reason") or {}
+        rule = "device_exhausted" if full_card(reason) else reason.get("rule")
         edge = (
             calibrating
             and memory_stop
@@ -3016,6 +3027,7 @@ class ModelScheduler(Scheduler):
             learner.set("dream_capacity_edges", None)
             return  # It is under way: unfinished nights resume on their own.
 
+        from .sleep.calibrate import full_card
         from .sleep.calibration_state import can_train
         from .wording import DEVICE_FULL
 
@@ -3079,7 +3091,7 @@ class ModelScheduler(Scheduler):
             waits = (learner.get("dream_memory_waits") or 0) + 1
             # A full graphics card, or a wait for one (calibrate.waiting_for_held):
             # it says so, and at the end what to do, as after an error below.
-            card = rule == "device_exhausted" or (
+            card = full_card(reason) or (
                 rule == "admission_prediction"
                 and not predicted.get("peak_bytes")
                 and predicted.get("device_peak_bytes")

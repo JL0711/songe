@@ -1429,6 +1429,35 @@ def test_a_stop_before_any_size_that_can_train_is_measured_again(store):
     assert learner.get("memory_hold")["retry_after"] > _time.time()
 
 
+def test_a_graphics_card_the_guard_found_full_is_named(store):
+    """The guard calls a card with nothing left "critical_pressure": the page
+    then said "18 GB free of 32 GB · close some apps" about system memory, or
+    "memory pressure was critical"."""
+    import time as _time
+    from types import SimpleNamespace
+
+    from songe.config import Config
+    from songe.schedule import ModelScheduler
+    from songe.status import deep_step, memory_hold
+    from songe.wording import DEVICE_FULL
+
+    learner = store.scoped("m")
+    fake = SimpleNamespace(installation_store=store, store=learner, config_for=lambda m: Config())
+    card = {"memory_total": 12 * 2**30, "memory_free": 11 * 2**30}
+    learner.set("last_memory_stop", {"available": 18 * 2**30, "total": 32 * 2**30, "stop_reason": {
+        "rule": "critical_pressure", "baseline": {"vram": [card]}, "observed": {"vram": [card | {"memory_free": 0}]}}})
+    learner.set("calibration", {"progress": {"complete": False}})
+    ModelScheduler.note_memory_hold(fake, "m", memory_stop=True, calibrating=True)
+    assert "the graphics card had no room left" in memory_hold(learner)
+    launch = {"model": "m", "requested": True, "nights": 0, "at": _time.time() - 1}
+    for _ in range(3):
+        ModelScheduler.carry_on(fake, "m", launch, calibrating=True, failed=False, interrupted=True,
+                                stopped_by="memory guard", memory_stop=True)
+        if learner.get("memory_wait"):
+            assert "waiting for memory on the graphics card · 11 GB free of 12 GB" in deep_step(learner)
+    assert learner.get("dream_stopped")["detail"] == DEVICE_FULL
+
+
 def test_measuring_inside_a_dream_is_its_own_step_not_training(config, store):
     """User decision: measuring must look clearly different from training:
     its own "Getting ready" step with the sizes tried and the limit found;
@@ -1571,6 +1600,36 @@ def test_a_pressed_deep_dream_waiting_for_memory_to_train_shows_then_ends(store)
     schedule.Scheduler.note_fit_wait(fake, sample, 13 * 2**30)
     assert learner.get("dream_stopped")["detail"] == "Waiting for memory"
     assert store.get("requested_sleep") is False and learner.get("fit_wait") is None
+
+
+@pytest.mark.parametrize("free, says", [(2.5, "on the graphics card · 2.5 GB free of 12 GB"), (12, "to train · 18 GB free")])
+def test_a_wait_for_the_graphics_card_says_so(store, monkeypatch, free, says):
+    """A game holds the card: "waiting for memory to train · 16.6 GB free,
+    training needs about ?" named the system's memory, of which there was
+    enough, and the note at the end said no more."""
+    from types import SimpleNamespace
+
+    from songe import schedule
+    from songe.cycle import deep_waiting
+    from songe.memory import Snapshot
+    from songe.platform import Accel
+    from songe.sleep import sizing
+    from songe.wording import DEVICE_FULL
+
+    gib = 2**30
+    # A size that takes 10 GB of the card; with a free card it is something else.
+    monkeypatch.setattr(sizing, "choose_size", lambda config, calibration, sample, history:
+                        {"fits": 1} if free < 12 and sample.vram[0].memory_free >= 10 * gib else None)
+    learner = store.scoped("m")
+    fake = SimpleNamespace(store=learner, config=None, pressure_history=SimpleNamespace(data={}))
+    store.set("requested_sleep", True)
+    store.set("requested_model", "m")
+    sample = Snapshot(32 * gib, 18 * gib, vram=(Accel("cuda", "gpu", 12 * gib, int(free * gib)),))
+    schedule.Scheduler.note_fit_wait(fake, sample, None)
+    assert f"waiting for memory {says}" in deep_waiting(learner, "m", None)
+    learner.set("fit_wait", learner.get("fit_wait") | {"since": 0})
+    schedule.Scheduler.note_fit_wait(fake, sample, None)
+    assert learner.get("dream_stopped")["detail"] == (DEVICE_FULL if free < 12 else "Waiting for memory")
 
 
 def test_a_pressed_deep_dream_whose_night_failed_retries_then_says_why(store):

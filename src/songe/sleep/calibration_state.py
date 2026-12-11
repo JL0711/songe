@@ -174,11 +174,16 @@ def can_train(config, calibration):
 _GROWTH = {}
 
 
-def needs_growth(config, store):
+def needs_growth(config, store, freed=True):
     """Cached until the store is written or the policy changes; dashboards
     and the scheduler ask on each refresh. While measuring, the store is
     written every few seconds, so the answer is mostly recomputed: the pool
-    is read in SQL (Store.sample_revisions), never decoded."""
+    is read in SQL (Store.sample_revisions), never decoded.
+
+    freed: also when the memory a held size waits for is free again. The
+    scheduler asks that. Asked once more by the training it started, after it
+    had put the served model away, the answer was yes: each run ended before
+    it trained, for up to a day."""
     from ..log import change_mark
 
     path = getattr(store, "path", None)
@@ -190,7 +195,7 @@ def needs_growth(config, store):
         if len(_GROWTH) > 64:  # one entry per model and store version
             _GROWTH.clear()
         _GROWTH[key] = _needs_growth(config, store)
-    return _GROWTH[key] or memory_freed(store, config)
+    return _GROWTH[key] or freed and memory_freed(store, config)
 
 
 # What a held size records beside the size itself.
@@ -265,9 +270,25 @@ def memory_freed(store, config=None):
         return False
 
 
+# How long one reading of the card answers card_freed.
+CARD_READ_SECONDS = 30
+_CARD_READ = {}
+
+
 def card_freed(config, held):
     """Whether a size the graphics card had no room for is worth another try
-    (still_held)."""
+    (still_held). The open page asks every second or two, and reading an AMD
+    card starts a program each time (rocm-smi)."""
+    key = (policy_key(config), json.dumps(held, sort_keys=True))
+    at, answer = _CARD_READ.get(key, (None, False))
+    if at is None or time.monotonic() - at >= CARD_READ_SECONDS:
+        _CARD_READ.clear()
+        at, answer = time.monotonic(), _card_freed(config, held)
+        _CARD_READ[key] = at, answer
+    return answer
+
+
+def _card_freed(config, held):
     try:
         from ..memory import TrainingPlatform, snapshot
         from ..platform import current

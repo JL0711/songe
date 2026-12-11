@@ -594,6 +594,17 @@ def free_needed(config, calibration, sample, pressure_data, accept=None):
     return high
 
 
+def card_short(config, calibration, sample, pressure_data):
+    """Whether the graphics card is what has too little free: with all of it
+    free, something would be admitted."""
+    from dataclasses import replace
+
+    cards = [replace(card, memory_free=card.memory_total) for card in sample.vram]
+    return bool(cards) and choose_size(
+        config, calibration, replace(sample, vram=cards), pressure_data
+    ) is not None
+
+
 def teacher_card_shortfall(calibration, sample, length):
     """Card memory still missing for the shortest measured teacher of at least
     `length` tokens, as training would predict it; None when there is no

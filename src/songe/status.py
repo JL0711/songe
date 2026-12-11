@@ -218,6 +218,9 @@ def deep_step(store):
     fit = store.get("fit_wait")
     if fit:
         gb = lambda n: f"{n / 2**30:.1f} GB".replace(".0 GB", " GB") if isinstance(n, (int, float)) else "?"  # noqa: E731
+        if fit.get("card"):
+            return (f"Deep Dream · waiting for memory on the graphics card · {gb(fit['card'][0])} free of"
+                    f" {gb(fit['card'][1])} · close some apps · it starts on its own")
         return (f"Deep Dream · waiting for memory to train · {gb(fit.get('available'))} free,"
                 f" training needs about {gb(fit.get('needed'))} · close some apps · it starts on its own")
     if store.get("growth_requested"):

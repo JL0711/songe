@@ -11,7 +11,7 @@ from songe.backends import Interrupted
 from songe.config import Config
 from songe.memory import Snapshot
 from songe.platform import Memory, Power
-from songe.sleep import calibrate, worker
+from songe.sleep import calibrate, calibration_state, worker
 from songe.sleep.calibration_state import (
     coverage,
     measure_pool,
@@ -1555,7 +1555,6 @@ def test_a_size_held_by_the_card_is_tried_again_after_a_day(monkeypatch):
     """A game may have filled the card while it was measured: what is free
     later never shows that."""
     from songe.platform import Accel
-    from songe.sleep import calibration_state
 
     size = {"sequence": 900, "kind": "sequence", "needed_bytes": 3 * GB, "card_free_bytes": 11 * GB, "alone": True}
 
@@ -1592,6 +1591,89 @@ def test_a_card_too_full_for_the_smallest_size_is_still_an_error_that_says_so(co
     monkeypatch.setattr(card.backend, "train", lambda *a: card.full())
     assert card.run(store, monkeypatch) == "error"
     assert store.get("child_error") == DEVICE_FULL and not store.get("calibration").get("held")
+
+
+@pytest.mark.parametrize("how", ["error", "guard"])
+def test_a_game_on_the_card_before_anything_can_train_does_not_cost_a_day(config, store, measured, monkeypatch, how):
+    """A game holds the card for a few minutes while the first size with a whole
+    answer in it is measured. Held, that size waited for more than the whole
+    card, and nothing could train for a day. There is no smaller size to go on
+    with yet, so it is tried again as any other error."""
+    card = Card(measured, monkeypatch, full_at=0, how=how)
+    store.set("calibration", {})
+    assert card.run(store, monkeypatch) == ("error" if how == "error" else "memory")
+    saved = store.get("calibration")
+    assert card.tried[-1][1] > 1 and saved["rows"] and not saved.get("held")
+    assert not calibration_state.can_train(config, saved)
+    card.full_at = 10**9  # the game has ended
+    assert needs_growth(config, store) and card.run(store, monkeypatch) == "done"
+    assert calibration_state.can_train(config, store.get("calibration"))
+
+
+def test_a_model_that_does_not_fit_the_card_is_no_size_that_failed(config, store, measured, monkeypatch):
+    """The agent came back while a size was measured (it stays in progress), and
+    then a program filled the card: the model was loaded again every two
+    minutes, with nothing said, because its error counted as that size's."""
+    from songe.wording import DEVICE_FULL
+
+    card = Card(measured, monkeypatch, full_at=600)
+    assert card.run(store, monkeypatch) == "memory"  # something is measured, 900 does not fit
+    saved = store.get("calibration")
+    size = {k: saved["held"][0][k] for k in ("sequence", "response_tokens", "token_chunk", "accumulation")}
+    store.set("calibration", saved | {"in_progress": size | {"kind": "sequence", "phase": "train", "alone": True}})
+    monkeypatch.setattr(card.backend, "__init__", lambda *a: card.full())
+    held = saved["held"]
+    assert card.run(store, monkeypatch) == "error"
+    assert store.get("child_error") == DEVICE_FULL
+    assert store.get("calibration")["held"] == held and not store.get("calibration")["progress"]["complete"]
+
+
+def test_a_night_trains_at_the_size_it_was_started_with(config, store, measured, monkeypatch):
+    """The scheduler saw no more memory free than when the size was held, put the
+    served model away and started training; that asked again, saw the memory
+    the served model had given back, and ended to have the size measured:
+    47 times in a day, with nothing trained and nothing measured."""
+    config.calibration_available = True
+    card = Card(measured, monkeypatch, full_at=600)
+    while needs_growth(Config.load(store.root), store):
+        card.run(store, monkeypatch)
+    card.other = -2.0  # the served model is off the card now
+    calibration_state._CARD_READ.clear()
+    assert needs_growth(config, store) and not needs_growth(config, store, freed=False)
+    monkeypatch.setattr(worker, "preview", lambda *a: ({"reason": "Ready"}, [step()], []))
+    result = worker.run(config, store, sizing={"max_sequence": 256, "max_teacher_sequence": 256})
+    assert "growth" not in result["reason"] and "deferred" in result["reason"]  # what stops this small size
+
+
+def test_the_card_is_read_once_for_many_looks_at_the_page(config, monkeypatch):
+    """Reading an AMD card starts a program; the open page asks every 1.5 s."""
+    from songe import memory, platform
+
+    reads, now = [], [1000.0]
+    monkeypatch.setattr(platform, "current", lambda: SimpleNamespace())
+    monkeypatch.setattr(memory, "TrainingPlatform", lambda *a: None)
+    monkeypatch.setattr(memory, "snapshot", lambda *a: reads.append(1) or Snapshot(32 * GB, 20 * GB))
+    monkeypatch.setattr(calibration_state.time, "monotonic", lambda: now[0])
+    calibration_state._CARD_READ.clear()
+    held = [{"sequence": 900, "kind": "sequence", "card_free_bytes": 11 * GB, "needed_bytes": 0, "alone": True, "at": 0}]
+    answers = [calibration_state.card_freed(config, held) for _ in range(20)]
+    assert answers == [True] * 20 and len(reads) == 1  # held since 1970: a day has passed
+    now[0] += calibration_state.CARD_READ_SECONDS
+    assert calibration_state.card_freed(config, held) and len(reads) == 2
+
+
+def test_a_size_that_fills_a_machine_whose_card_is_its_memory_is_held(config, store, measured):
+    """GB10 / DGX Spark: what a size puts on the card is gone from the system's
+    free memory and not in the process's own count, so the size was taken for
+    another program's fault and tried in every idle gap (522 times in a
+    simulated day), and nothing trained."""
+    calibrate._calibrate(config, store.root, (256,))
+    for cards, held in (([], False), ([{"memory_total": 25.8 * GB, "memory_free": 3.5 * GB}], True)):
+        saved = store.get("calibration")
+        stop(saved, PROBE | {"kind": "sequence", "phase": "train"}, 2.0, rule="memory_margin")
+        saved["memory_stop"]["stop_reason"]["observed"]["vram"] = cards
+        calibrate.record_capacity_stop(store, saved)
+        assert any(h["sequence"] == 4169 for h in store.get("calibration").get("held", [])) is held
 
 
 def test_a_held_smallest_size_waits_without_loading_the_model(

@@ -399,8 +399,11 @@ def record_capacity_stop(store, saved):
     One that filled the graphics card is held by what the card had free
     (still_held). By system memory it was free again at once: with a
     conversation too long for a 12 GB card the same size was tried in every
-    idle gap, the model loaded for it each time, and nothing ever trained."""
-    from .calibration_state import policy_key
+    idle gap, the model loaded for it each time, and nothing ever trained.
+    While nothing measured can train there is no smaller size to go on with,
+    and one that failed alone on the card is not held: a game that took 7 GB
+    for ten minutes would have kept a whole card from learning for a day."""
+    from .calibration_state import can_train, policy_key
 
     if count_teacher_try(saved):
         store.set("calibration", saved)
@@ -434,7 +437,15 @@ def record_capacity_stop(store, saved):
     drop = (reason.get("baseline") or {}).get("available", 0) - observed.get(
         "available", 0
     )
-    if card and size.get("phase") in CARD_PHASES:
+    if any(c.get("memory_total") == total for c in observed.get("vram") or []):
+        # A card without memory of its own (memory.shares_system_memory):
+        # what the probe put there is gone from `available`, not in its RSS.
+        own_bytes = max(own_bytes, drop)
+    if (
+        card
+        and size.get("phase") in CARD_PHASES
+        and (not size.get("alone") or can_train(config, saved))
+    ):
         hold(saved, probe | {
             "kind": kind,
             "needed_bytes": own_bytes,
@@ -524,18 +535,23 @@ def full_card(reason):
     return sum(card.get("memory_free", 0) for card in before) or None if full else None
 
 
-def card_stop(saved, exc):
+def card_stop(saved, exc, config):
     """The memory stop that an accelerator's out-of-memory error is while a
     size is measured, or None. As an error it ended a pressed Deep Dream, and
     an automatic one tried the same size again after ever longer waits; as a
-    stop, the size is held and the smaller ones stand. With nothing measured
-    there is no smaller one: that stays the error that says what to do."""
+    stop, the size is held and the smaller ones stand. While nothing measured
+    can train there is no smaller one (record_capacity_stop), and a model
+    that could not even be loaded is no size at all, also when an interrupted
+    run left one in progress: both stay the error that says what to do."""
     from ..memory import MemoryPressure, saved_sample, stopped_sample
+    from .calibration_state import can_train
 
     size, before = saved.get("in_progress") or {}, saved.get("memory_baseline")
     if not (
         device_full(exc)
+        and not saved.get("loading")
         and saved.get("rows")
+        and (not size.get("alone") or can_train(config, saved))
         and size.get("phase") in CARD_PHASES
         and (before or {}).get("vram")
     ):
@@ -1182,13 +1198,15 @@ def main():
     store = Store(args.data_dir)
     scoped = store.scoped(args.model_key) if args.model_key else store
     scoped.set("child_error", None)
+    config = None
     try:
-        (_calibrate if args.child else calibrate)(
+        config = (
             Config.for_model(args.data_dir, args.model_key)
             if args.model_key
-            else Config.load(args.data_dir),
-            args.data_dir,
-            tuple(int(v) for v in args.lengths.split(",")),
+            else Config.load(args.data_dir)
+        )
+        (_calibrate if args.child else calibrate)(
+            config, args.data_dir, tuple(int(v) for v in args.lengths.split(","))
         )
     except Exception as exc:
         from ..artifacts.storage import StorageWait
@@ -1204,7 +1222,7 @@ def main():
         if args.child and record_buffer_ceiling(scoped, str(exc).encode()):
             return
         saved = scoped.get("calibration") or {}
-        if args.child and (stop := card_stop(saved, exc)):
+        if args.child and config and (stop := card_stop(saved, exc, config)):
             record_memory_stop(scoped, stop, calibration=True)
             raise stop from exc
         if count_teacher_try(saved):
