@@ -277,19 +277,36 @@ SCRIPTS = (
     re.compile(r"[\u0e00-\u0e7f]"),  # Thai
 )
 # A language of Latin letters asked for by name, or a translation ("Always
-# answer in English.", "翻译成英文").
+# answer in English.", "翻译成英文"); not the 法文 of 方法文档 (the docs of a
+# method) and 语法文件 (a grammar file), nor the 法语 of 语法语义.
 TONGUE = re.compile(
     r"\b(?:english|spanish|french|german|portuguese|italian|dutch|turkish|vietnamese|indonesian|translat\w*)\b"
-    r"|(?:英|法|德|西班牙|葡萄牙|意大利|荷兰|土耳其|越南|印尼)[语語文]|翻译|翻譯|翻訳|영어|번역|английск|перев[ео]д",
+    r"|(?:英|德|西班牙|葡萄牙|意大利|荷兰|土耳其|越南|印尼)[语語文]"
+    r"|(?:(?<=[对對]方)|(?<![方语語算]))法(?:[语語]|文(?![件档檔]))"
+    r"|翻译|翻譯|翻訳|영어|번역|английск|перев[ео]д",
     re.I,
 )
 # A line of code written without a fence: a comment, a bracket, a quoted
 # string, a keyword or a "name: value" starts it, or a call, an assignment, a
-# flag or the end of a statement is in it.
+# flag or the end of a statement is in it. So is a name alone, and a command
+# or a piece of SQL ("git merge origin/main", "where active order by name")
+# with no end or word of a sentence in it.
 CODE_LINE = re.compile(
     r"^\s*(?:[#${}\[\]()<'\"/^@]|--|[A-Z]{3,} [A-Za-z0-9./$({\[-]|[\w.-]+:(?: \S+){0,2}$"
     r"|(?:import|from|def|class|return|const|let|var|if|for|while|else|try|export|async|public|private)\b)"
-    r"|[;{}\\]\s*$|=>|&&| =|\w\(|://| --?[a-z]"
+    r"|[;{}\\]\s*$|=>|&&| =|\w\(|://| --?[a-z]|^\s*\S+\s*$"
+    r"|^\s*(?:git|docker|kubectl|npm|npx|pnpm|yarn|pip3?|uv|python3?|node|cargo|go|make|brew|apt(?:-get)?|sudo|cd|ls|cp|mv"
+    r"|rm|mkdir|curl|ssh|select|insert into|update|delete from|where|order by|group by|(?:left |inner )?join|values|set)"
+    r" (?!.*(?:[.!?:]\s*$|\b(?:the|an?|is|are|you|your|it|its|this|that)\b))"
+)
+# Words kept inside code: a docstring, a block comment.
+CODE_DOC = re.compile(r'""".*?"""|\'\'\'.*?\'\'\'|/\*.*?\*/', re.S)
+# A message that asks for a commit message, which is English in most projects
+# whatever language its author speaks.
+COMMIT_MESSAGE = re.compile(
+    r"(?<![a-z])commit\s*(?:message|msg|title|信息|说明|說明|消息|描述)|提交(?:信息|訊息|说明|說明|消息|描述|记录|記錄|日志)"
+    r"|コミットメッセージ|커밋 ?메시지|сообщени\w* (?:к |для )?коммит",
+    re.I,
 )
 
 
@@ -305,7 +322,7 @@ def latin(answer, script):
     from ..quick import visible
 
     text = prose(visible(answer or ""))
-    words = [line for line in text.splitlines() if not CODE_LINE.search(line)]
+    words = [line for line in CODE_DOC.sub(" ", text).splitlines() if not CODE_LINE.search(line)]
     return len(re.findall(r"[A-Za-z]", " ".join(words))) >= 40 and not script.search(text)
 
 
@@ -315,12 +332,18 @@ def switched(messages, before, after, about):
     and the answer with the note (after) is in Latin letters alone, where the
     one without it (before) is not. Never when the message asks for such a
     language by name, or the lesson (about: its words and the feedback it
-    came from) is about the language of answers."""
+    came from) is about the language of answers; nor when it asks for a commit
+    message and the answer without the note has one in Latin letters, with its
+    words around it: "Just the commit message, no explanation." leaves the
+    message alone, and all its scenes were dropped."""
+    from ..quick import visible
     from ..sleep.judged import said
 
     last = next((m for m in reversed(messages) if m.get("role") == "user"), None)
     asked = said((last or {}).get("content"))
     if TONGUE.search(f"{about}\n{asked}") or re.search(r"\blanguage\b|语言|語言", str(about), re.I):
+        return False
+    if COMMIT_MESSAGE.search(asked) and re.search(r"[A-Za-z]+(?:\(\S+\))?:?(?: [A-Za-z]+){2}", visible(before or "")):
         return False
     return any(
         len(script.findall(prose(asked))) >= 2 and latin(after, script) and not latin(before, script)

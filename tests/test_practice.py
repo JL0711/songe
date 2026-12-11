@@ -413,6 +413,76 @@ def test_an_answer_leaves_the_users_language_unless_the_lesson_names_one():
     assert switched(russian, "Запрос query читает данные с сервера.", english, tables)
 
 
+COMMIT_MESSAGES = ["帮我写一条提交信息：修复了登录会话过早过期的问题", "写个commit message：把购物车的税率改成按地区计算",
+                   "这次改动的提交信息怎么写？给导出加上了重试"]
+COMMIT_TAUGHT = "fix: extend the login session timeout so users are not signed out early"
+
+
+@pytest.mark.parametrize("plain, kept", [
+    ("好的，提交信息如下：\n\n```\nfix: extend login session timeout\n```\n\n它说明了修复内容。", True),
+    ("提交信息：\n```\n# 提交\ngit commit -m 'fix: extend login session'\n```", True),
+    ("可以写 fix: extend login timeout（延长登录会话的超时时间）。", True),
+    ("提交信息：\n```\nfix: 延长登录会话的超时时间\n```", False),
+])
+def test_a_commit_message_alone_is_no_answer_in_another_language(store, monkeypatch, plain, kept):
+    """"Just the commit message, no explanation." from a user who writes
+    Chinese: the plain answer wraps an English message in Chinese words, the
+    answer with the note is the message alone. All its scenes were dropped,
+    though each shows what the lesson asks for. One that was Chinese without
+    the note is another language."""
+    rows = chat_written(store, monkeypatch, ChatWriter(messages=COMMIT_MESSAGES, plain=plain, taught=COMMIT_TAUGHT))
+    assert all((r["drop"] is None) is kept for r in rows)
+    assert kept or all(r["why"]["changes"] == "another language" for r in rows)
+
+
+def test_code_without_a_fence_is_no_answer_in_another_language():
+    from songe.practice.checks import switched
+
+    def left(asked, plain, taught, lesson="Only the commands, no explanation."):
+        return switched([{"role": "user", "content": asked}], plain, taught, lesson)
+
+    # Commands and lower-case SQL with no fence around them.
+    git = "git fetch origin\ngit checkout feature/login\ngit merge origin/main"
+    docker = "docker compose pull\ndocker compose up\ndocker compose logs api"
+    sql = "select name, email from users where active order by created_at"
+    for code in (git, docker, sql, sql.replace(" from", "\nfrom").replace(" where", "\nwhere")):
+        assert not left("怎么做？给我命令。", f"可以这样：\n```\n{code}\n```\n执行后就好了。", code), code
+    # Names, and code whose words are in its docstring or its block comment.
+    assert not left("给这三个类起名字", "可以叫：会话管理器等。", "UserSessionManager\nLoginTimeoutHandler\nTokenRefreshService")
+    for doc in ('"""\n    Check if a given string is a valid email address, by a standard pattern.\n    """',
+                "/**\n * Check if a given string is a valid email address, by a standard pattern.\n */"):
+        assert not left("写一个函数，判断邮箱格式", "好的，代码如下。", f"def valid(text):\n    {doc}\n    return True")
+    # Explained in English is another language still, whatever the line starts
+    # with and whatever code stands beside it.
+    asked, plain = "git rebase 和 git merge 有什么区别？", "rebase 改写历史，merge 保留历史。\n```\ngit rebase main\n```"
+    assert left(asked, plain, "git rebase moves your commits on top of another branch.\ngit merge joins two histories.")
+    assert left(asked, plain, "`git rebase` rewrites the commits of a branch\n`git merge` keeps both histories as they were")
+    assert left(asked, plain, f"{git}\n\nThis brings your branch up to date with the main branch of the server.")
+    debounce = "```js\nconst debounce = (fn, ms) => {\n  let t;\n  return () => { clearTimeout(t); t = setTimeout(fn, ms); };\n};\n```"
+    assert left("写一个防抖函数", f"可以这样写：\n{debounce}\n每次调用都会重置定时器。",
+                f"Here is a debounce function:\n{debounce}\nEach call resets the timer, so it only runs after the delay.")
+    assert left("登录为什么总是过期？", "会话超时设得太短，改长一点就行。",
+                "Fix: the session timeout is too short, so increase it to one hour in the settings file.")
+    assert left("怎么撤销已经推送的提交？", "这样：\n```\ngit revert HEAD\ngit push origin main\n```",
+                "Revert the commit and push the revert, which keeps the history intact for everyone else")
+    assert left("线程和进程有什么区别？", "线程共享内存，进程各自独立。",
+                "threads share memory, processes do not\nthreads are cheaper to start\nprocesses survive a crash of another one")
+
+
+def test_a_language_is_not_read_out_of_an_ordinary_word():
+    """方法文档 (the docs of a method) and 语法文件 (a grammar file) hold 法文,
+    French, and turned the language check off."""
+    from songe.practice.checks import switched
+
+    chinese = "这个方法读取配置，然后返回结果。"
+    english = "The method reads the configuration and returns the result to the caller."
+    for asked in ("写一下这个方法文档", "语法文件怎么写？", "算法文档放在哪里？", "解释这个方法语义", "把用法文档补上", "这门语言的语法语义"):
+        assert switched([{"role": "user", "content": asked}], chinese, english, "Keep it short."), asked
+    for asked in ("用法文回答这个问题", "用法语回答", "翻成法语给我看", "这段改成英文文档", "请用德文写一遍", "英文文件怎么写", "把这个页面英文化",
+                  "给对方法语回复一封邮件"):
+        assert not switched([{"role": "user", "content": asked}], chinese, english, "Keep it short."), asked
+
+
 def test_a_plain_scene_is_kept_when_the_judge_cannot_tell_in_one_order(store, monkeypatch):
     """Live: of 384 scenes 173 were kept, and many dropped ones did follow
     the lesson (answers that began "Yes, chef.", bare SQL under "Only the
