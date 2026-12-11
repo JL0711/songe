@@ -390,7 +390,7 @@ def record_capacity_stop(store, saved):
         store.set("calibration", saved)
     size = saved.get("in_progress")
     state = saved.get("progress") or {}
-    if not size and not saved.get("rows"):
+    if saved.get("loading") and not saved.get("rows"):
         record_load_stop(store, saved)
         return
     if not size or not state.get("target_sequence"):
@@ -441,12 +441,18 @@ def record_capacity_stop(store, saved):
     mark_capacity_samples(config, store, saved)
 
 
+# What a stop while loading recorded holds this long at most: the model's
+# settings or the packages may have changed since, and only a load can tell.
+LOAD_STOP_SECONDS = 86400
+
+
 def record_load_stop(store, saved):
     """Stopped before its first probe, while loading the model: every try
     loads the same model, so one with no more memory free is stopped the same
     way. Live, on a 24 GB Mac with about 9 GB free, that was three tries of
     an 8 GB model in four minutes, two at critical pressure. What the load
-    reached is kept, and measuring waits until that much is free (_measure)."""
+    reached is kept, and measuring waits until that much is free, or for
+    LOAD_STOP_SECONDS (_measure)."""
     stop = saved.get("memory_stop") or {}
     reason = stop.get("stop_reason") or {}
     observed = reason.get("observed") or {}
@@ -456,7 +462,12 @@ def record_load_stop(store, saved):
     )
     # As for a held size: only when the load caused at least half the drop.
     if own_bytes and 0 < drop <= 2 * own_bytes:
-        saved["load_stopped_bytes"] = max(own_bytes, drop)
+        # What else went may be another program's, which the next load does not
+        # need: at first only the load's own memory is waited for. A load that
+        # this let through and that was stopped again needed the whole drop.
+        again = "load_stopped_bytes" in saved
+        saved["load_stopped_bytes"] = int(max(own_bytes, drop) if again else own_bytes)
+        saved["load_stopped_at"] = time.time()
         store.set("calibration", saved)
 
 
@@ -478,6 +489,11 @@ def _calibrate(config, root, lengths):
         collect_calibration(root, store, leased=True)
         collect_scratch(store)
         admit_storage(config, store, current(), calibration=True)
+        saved = store.get("calibration") or {}
+        if saved.pop("loading", None):
+            # Left by a load that ended without measuring. A stop from here to
+            # the next load (a GGUF's conversion) is not that load's.
+            store.set("calibration", saved)
         if config.model_key:
             from ..models.registry import prepare
 
@@ -591,12 +607,15 @@ def _measure(config, root, lengths):
             failures + held(saved, "sequence"),
         )
         if next(left, None) is None:
-            raise waiting_for_memory(saved)
+            raise waiting_for_held(saved, baseline, margin)
     stopped = saved.get("load_stopped_bytes")
-    if stopped and stopped + margin > baseline.available:
+    recent = 0 <= time.time() - saved.get("load_stopped_at", 0) < LOAD_STOP_SECONDS
+    if stopped and recent and stopped + margin > baseline.available:
         # The last try was stopped while loading (record_load_stop); with no
         # more memory free, this one would be stopped the same way.
-        raise RuntimeError(f"measuring waits for {stopped / 1e9:.1f} GB of free memory")
+        raise waiting_for_memory(stopped, baseline, margin)
+    # A stop from here to the first save_progress is the load's.
+    store.set("calibration", (store.get("calibration") or {}) | {"loading": True})
     # Python 3.11/3.12's Windows monotonic clock can round short probes to zero.
     # Use the high-resolution performance counter for measured phase costs.
     loading = time.perf_counter()
@@ -648,7 +667,8 @@ def _measure(config, root, lengths):
         "hardware": hardware.dict(),
         "memory_baseline": asdict(baseline),
     }
-    saved.pop("load_stopped_bytes", None)  # this load got through
+    for key in ("load_stopped_bytes", "load_stopped_at"):
+        saved.pop(key, None)  # this load got through
     save_progress(policy, store, saved, target, pool)
     if saved["progress"]["complete"]:
         # Existing measurements may already cover a changed pool. Learn its
@@ -883,7 +903,7 @@ def _measure(config, root, lengths):
             # (record_capacity_stop): a wait, not something this model cannot
             # do. As a ValueError it was kept as the model's capability error,
             # and the same one on the next try marked it unsupported for good.
-            raise waiting_for_memory(saved)
+            raise waiting_for_held(saved, baseline, margin)
         raise ValueError("max_sequence cannot fit this tokenizer's prompts")
     measure_teachers(
         policy, store, saved, backend, platform, baseline, target, pool, teacher_target
@@ -900,9 +920,26 @@ def held(saved, kind):
     return [h for h in saved.get("held", []) if h.get("kind") == kind]
 
 
-def waiting_for_memory(saved):
+def waiting_for_held(saved, baseline, margin):
     need = min(h["needed_bytes"] for h in held(saved, "sequence"))
-    return RuntimeError(f"measuring waits for {need / 1e9:.1f} GB of free memory")
+    return waiting_for_memory(need, baseline, margin)
+
+
+def waiting_for_memory(need, baseline, margin):
+    """A memory stop like the guard's, so the child exits with MEMORY_EXIT and
+    the scheduler waits and tries again as after one. As an error it counted
+    as failed measuring: retries up to a day apart however much memory was
+    free by then, and a pressed Deep Dream that "did not finish"."""
+    from ..memory import MemoryPressure, stopped_sample
+
+    prediction = {"peak_bytes": need, "device_peak_bytes": 0, "margin_bytes": margin}
+    wait = MemoryPressure(
+        stopped_sample(
+            baseline, "admission_prediction", baseline=baseline, prediction=prediction
+        )
+    )
+    wait.args = (f"measuring waits for {need / 1e9:.1f} GB of free memory",)
+    return wait
 
 
 def next_teacher(saved, teacher_target):
@@ -1054,6 +1091,7 @@ def main():
         )
     except Exception as exc:
         from ..artifacts.storage import StorageWait
+        from ..memory import MemoryPressure
         from ..telemetry import failure_hint
         from ..wording import DEVICE_FULL
 
@@ -1067,6 +1105,11 @@ def main():
         saved = scoped.get("calibration") or {}
         if count_teacher_try(saved):
             scoped.set("calibration", saved)
+        if isinstance(exc, MemoryPressure):
+            # A wait, not an error to show. The scheduler says why it holds
+            # from the last stop, and the guard's is not this one.
+            scoped.set("last_memory_stop", asdict(exc.memory) | {"stop_reason": exc.reason})
+            raise
         scoped.set(
             "child_error",
             DEVICE_FULL if device_full(exc) else failure_hint("Calibration", args.data_dir),

@@ -1467,6 +1467,7 @@ def test_a_try_stopped_while_loading_waits_for_that_memory(
         saved["rows"] = []
         saved.pop("budget", None)
         stop(saved, None, own_gb)  # 12.9 GB free before, 3.5 GB at the stop
+        saved["loading"] = True
         store.set("calibration", saved)
         calibrate.record_capacity_stop(store, saved)
         loads.clear()
@@ -1487,3 +1488,243 @@ def test_a_try_stopped_while_loading_waits_for_that_memory(
 
     # Something else took most of the memory: a retry, as before.
     assert "load_stopped_bytes" not in stopped_loading(2.0)
+
+
+def measuring_child(store, monkeypatch, model=None):
+    """The measuring child as the scheduler starts it, in this process: its
+    exit code."""
+    from songe.telemetry import diagnostic_main
+
+    argv = ["calibrate", "--data-dir", str(store.root), "--child"]
+    monkeypatch.setattr("sys.argv", argv + (["--model-key", model] if model else []))
+    try:
+        diagnostic_main(calibrate.main)
+    except SystemExit as exc:
+        return exc.code
+    return 0
+
+
+def stopped_while_loading(own_gb, left_gb, before_gb):
+    """The guard's stop of a load: its own memory, and what was free."""
+    from songe.memory import stopped_sample
+
+    return stopped_sample(
+        Snapshot(24 * GB, int(left_gb * GB), "critical"), "critical_pressure",
+        baseline=Snapshot(24 * GB, int(before_gb * GB)), tree_rss_bytes=int(own_gb * GB),
+    )
+
+
+@pytest.fixture
+def loading(config, store, measured, monkeypatch):
+    """Measuring starts from nothing, and a load can be stopped by the guard:
+    loading.stop is what its stop recorded, loading.free the GB free."""
+    from songe.memory import record_memory_stop
+
+    backend, machine = measured
+    store.set("calibration", {})
+    state = SimpleNamespace(loads=[], stop=None, free=20, machine=machine)
+    machine.memory = lambda: Memory(24 * GB, int(state.free * GB))
+
+    class Killed(BaseException):
+        """The guard ends the child: nothing of it runs after."""
+
+    def load(self, backend_config, check):
+        state.loads.append(1)
+        self.config, self.tokenizer = backend_config, Tokenizer()
+        if state.stop is not None:
+            raise Killed
+
+    monkeypatch.setattr(backend, "__init__", load)
+
+    def attempt(store=store):
+        try:
+            return calibrate._calibrate(config, store.root, (256,))
+        except Killed:
+            record_memory_stop(store, state.stop, calibration=True)
+            return "stopped"
+
+    state.attempt, state.Killed = attempt, Killed
+    return state
+
+
+@pytest.mark.parametrize("pressed", [False, True])
+async def test_a_wait_for_memory_before_loading_is_not_a_failed_measuring(
+    config, store, loading, monkeypatch, pressed
+):
+    """A try that waited for memory instead of loading exited as an error: the
+    status said "calibration failed · songe doctor", the next tries came 5, 10,
+    20 minutes and up to a day later even with the memory free again, and a
+    pressed Deep Dream ended with "did not finish"."""
+    from songe.memory import MEMORY_EXIT
+    from songe.models import registry
+
+    registry.migrate(config, store)
+    registry.support(store, "base-test", "pending")
+    monkeypatch.setattr(registry, "prepare", lambda *args: None)  # weights in place
+    learner = store.scoped("base-test")
+    scheduler = schedule.ModelScheduler(config, store, SimpleNamespace(), loading.machine)
+
+    async def run(code, stop=None):
+        async def waited():
+            return code
+
+        scheduler.select("base-test")
+        scheduler.calibrating, scheduler.memory_stop_sample = True, stop
+        scheduler.process = SimpleNamespace(returncode=code, wait=waited)
+        scheduler.launch = {"model": "base-test", "requested": pressed, "nights": 0, "at": 0}
+        store.set("requested_model", None)
+        store.set("requested_sleep", False)
+        learner.set("last_memory_baseline", {"available": int(loading.free * GB)})
+        await scheduler.finish()
+
+    # The load is stopped at critical pressure, 9.3 GB free before it.
+    loading.free, loading.stop = 9.3, stopped_while_loading(8.2, 3.2, 9.3)
+    with pytest.raises(loading.Killed):
+        measuring_child(store, monkeypatch, "base-test")
+    await run(1, loading.stop)
+    loading.stop = None
+    # Long after the stop, with no more memory free.
+    learner.set("last_memory_stop_at", 0)
+    code = measuring_child(store, monkeypatch, "base-test")
+    await run(code)
+    assert learner.get("failures") is None and learner.get("child_error") is None
+    assert code == MEMORY_EXIT and len(loading.loads) == 1
+    row = registry.summaries(config, store)[0]
+    assert row["support"] == "pending"
+    assert row["reason"] == "calibration paused · memory · retry when idle"
+    assert "failed" not in scheduler.reason
+    if pressed:
+        # Still this Dream, waiting longer each time; then the note says why.
+        assert learner.get("memory_wait")["try"] == 2
+        assert store.get("requested_sleep") is True
+        await run(measuring_child(store, monkeypatch, "base-test"))
+        assert learner.get("dream_stopped")["detail"] == "Waiting for memory"
+        assert len(loading.loads) == 1
+        return
+    # Spaced by the hold, longer each time in a row, not a loop of children.
+    for tries in (2, 3):
+        hold = learner.get("memory_hold")
+        assert hold["try"] == tries
+        assert hold["rule"] == "admission_prediction"  # not the old stop's
+        assert hold["retry_after"] - hold["at"] == tries * schedule.MEMORY_BACKOFF
+        if tries == 2:
+            await run(measuring_child(store, monkeypatch, "base-test"))
+    # The service may restart in between: the hold is in the store, and is
+    # over early once clearly more memory is free. Then it loads and measures.
+    again = schedule.ModelScheduler(config, store, SimpleNamespace(), loading.machine)
+    assert again.memory_held(learner.get("memory_hold"))
+    loading.free = 20
+    assert not again.memory_held(learner.get("memory_hold"))
+    assert measuring_child(store, monkeypatch, "base-test") == 0
+    assert len(loading.loads) == 2 and learner.get("calibration")["rows"]
+
+
+def test_a_held_size_waits_for_memory_as_a_memory_stop(config, store, measured, monkeypatch):
+    """The same for a size held until its memory is free, before the load and
+    after it (a calibration saved without its smallest prompt)."""
+    from songe.memory import MEMORY_EXIT
+
+    config.calibration_available = False
+    calibrate._calibrate(config, store.root, (256,))
+    saved = store.get("calibration")
+    smallest = min(saved["rows"], key=lambda r: r["sequence"])
+    dims = ("sequence", "response_tokens", "token_chunk", "accumulation")
+    held = [{k: smallest[k] for k in dims} | {"kind": "sequence", "needed_bytes": 10**15}]
+    saved = saved | {"rows": [], "held": held}
+    saved.pop("budget", None)
+    for known in (saved, {k: v for k, v in saved.items() if k != "minimum_sequence"}):
+        store.set("calibration", known)
+        assert measuring_child(store, monkeypatch) == MEMORY_EXIT
+        assert store.get("child_error") is None
+        assert store.get("last_memory_stop")["stop_reason"]["rule"] == "admission_prediction"
+        assert store.get("calibration")["held"] == held
+
+
+def test_a_stop_while_loading_is_not_repeated_until_more_is_free_or_a_day_has_passed(
+    loading, store, monkeypatch
+):
+    """With no more memory free the same load is stopped the same way (live: 22
+    loads of an 8 GB model in a morning). But what a stop recorded can be wrong
+    by the time it is read (other settings, an update), and only a load clears
+    it: after a day one is tried again."""
+    clock = SimpleNamespace(now=1_700_000_000.0)
+    monkeypatch.setattr(calibrate.time, "time", lambda: clock.now)
+    loading.free, loading.stop = 9.3, stopped_while_loading(8.2, 3.2, 9.3)
+    assert loading.attempt() == "stopped"
+    for _ in range(22):
+        clock.now += 1000
+        with pytest.raises(RuntimeError, match="measuring waits for 8.2 GB of free memory"):
+            loading.attempt()
+    assert len(loading.loads) == 1
+    clock.now += 86400
+    assert loading.attempt() == "stopped" and len(loading.loads) == 2
+    # Stopped again: what it needs is known anew.
+    with pytest.raises(RuntimeError, match="measuring waits"):
+        loading.attempt()
+    # Saved before a stop kept its time: one load says whether it still holds.
+    saved = store.get("calibration")
+    saved.pop("load_stopped_at")
+    store.set("calibration", saved)
+    loading.stop = None
+    assert loading.attempt()
+    assert len(loading.loads) == 3 and "load_stopped_bytes" not in store.get("calibration")
+
+
+def test_memory_another_program_took_is_not_what_the_load_needs(loading, store):
+    """The load held 6 GB while another program took 5 GB: the wait was for the
+    whole 11 GB, though the 10.5 GB free since was more than it had had. The
+    first stop waits for the load's own memory only."""
+    loading.free, loading.stop = 14, stopped_while_loading(6, 3, 14)
+    assert loading.attempt() == "stopped"
+    loading.stop, loading.free = None, 8  # not enough for the load and the margin
+    with pytest.raises(RuntimeError, match="measuring waits"):
+        loading.attempt()
+    loading.free = 9
+    assert loading.attempt() and len(loading.loads) == 2
+
+
+def test_a_short_spike_of_another_program_does_not_cost_a_day(loading, store):
+    """An 8 GB load fits in 12 GB; another program took 2 GB for a moment and
+    gave them back. Waiting for the 10 GB that went down together, with the
+    margin, is waiting for more than this machine ever has free."""
+    loading.free, loading.stop = 12, stopped_while_loading(8, 2, 12)
+    assert loading.attempt() == "stopped"
+    loading.stop = None
+    assert loading.attempt() and len(loading.loads) == 2
+
+
+def test_a_load_stopped_twice_waits_for_all_that_went(loading, store):
+    """A process can count less memory than its load takes. Once a load that
+    the first stop's value let through is stopped again, the whole drop counts."""
+    loading.free, loading.stop = 9, stopped_while_loading(5, 1, 9)
+    assert loading.attempt() == "stopped"
+    assert loading.attempt() == "stopped" and len(loading.loads) == 2
+    for _ in range(5):
+        with pytest.raises(RuntimeError, match="measuring waits for 8.0 GB"):
+            loading.attempt()
+    assert len(loading.loads) == 2
+
+
+def test_a_stop_before_the_load_says_nothing_about_the_load(
+    config, store, loading, monkeypatch
+):
+    """Converting a GGUF runs in the same child before the load, with more
+    memory than the load takes. Its stop was kept as the load's, and measuring
+    then waited for 10.4 GB a load of 8 GB never needed."""
+    from songe.models import registry
+
+    converting = [True, False]
+
+    def prepare(*args):
+        if converting.pop(0):
+            raise loading.Killed
+
+    monkeypatch.setattr(registry, "prepare", prepare)
+    config.model_key = "base-test"
+    learner = store.scoped("base-test")
+    # An earlier load ended in an error, not a stop: over by the next run.
+    learner.set("calibration", {"loading": True})
+    loading.free, loading.stop = 10.5, stopped_while_loading(10.4, 2, 12.5)
+    assert loading.attempt(learner) == "stopped" and not loading.loads
+    loading.stop = None
+    assert loading.attempt(learner) and len(loading.loads) == 1
