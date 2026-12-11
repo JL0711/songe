@@ -17,6 +17,8 @@ import logging
 import re
 import time
 
+import httpx
+
 from ..reading import timeline
 from ..reading.client import Stopped
 from ..reading.views import shorten_paths
@@ -184,7 +186,8 @@ def save(store, row):
                 row["id"],
                 store.model_id,
                 row["signal_id"],
-                json.dumps(row, ensure_ascii=False),
+                # Half an emoji in a file the teacher wrote ended every night here.
+                json.dumps(row, ensure_ascii=False).encode("utf-8", "replace").decode(),
                 int(row["drop"] is None),
                 row["drop"],
                 time.time(),
@@ -502,9 +505,17 @@ async def write(store, reader, per_signal, *, limit=None):
                 )
             )
             stopped = False
-            for row, error in got:
+            for v, (row, error) in zip(variants[start : start + step], got, strict=True):
                 if isinstance(row, Stopped):
                     stopped = True
+                elif (row is None and not isinstance(error, httpx.ConnectError)
+                        and any(later not in variants for later in range(v + 1, per_signal + 1))):
+                    # An earlier run skipped it too and wrote a later one of its
+                    # lesson: it is the scene, not the server. Counted as not
+                    # built. Asked for again in every run, three such scenes
+                    # ended each one, and practice was given up for good.
+                    row = await write_like(store, reader, signal, v, request, items, lessons, "")
+                    await asyncio.to_thread(save, store, row)
                 elif row is None:
                     failed += 1
                     last = error

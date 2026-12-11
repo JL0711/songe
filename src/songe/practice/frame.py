@@ -25,6 +25,7 @@ import json
 import re
 import shlex
 import uuid
+from itertools import islice
 from pathlib import PurePosixPath
 
 from .prompts import has_files
@@ -106,9 +107,10 @@ def without_braces(pattern):
     a.tsx for a.{ts,tsx}."""
     choice = re.search(r"\{([^{}]*)\}", pattern)
     if not choice or pattern.count("{") > 4:  # a model that repeats itself writes hundreds
-        return [pattern]
-    parts = [pattern[: choice.start()] + part + pattern[choice.end():] for part in choice[1].split(",")]
-    return [full for part in parts for full in without_braces(part)]
+        yield pattern
+        return
+    for part in choice[1].split(","):
+        yield from without_braces(pattern[: choice.start()] + part + pattern[choice.end():])
 
 
 def matches(path, pattern):
@@ -187,7 +189,7 @@ class Workspace:
     def grep(self, args):
         try:
             pattern = re.compile(args.get("pattern") or "")
-        except re.error:
+        except (re.error, OverflowError, RecursionError):
             return error("Invalid regular expression"), False
         out, n = [], 0
         for rel, text in sorted(self.files.items()):
@@ -206,15 +208,17 @@ class Workspace:
         several endings (**/*.{ts,tsx}), for one folder, with a full path."""
         base, pattern = self.rel(path), self.rel(pattern) or "*"
         start = f"{base}/" if base else ""
+        # Each group multiplies them: three of 32 endings held everything up for 5 s.
+        wanted = list(islice(without_braces(pattern), 1000))
         return [r for r in sorted(self.files) if r.startswith(start)
-                and any(matches(r, one) or matches(r[len(start):], one) for one in without_braces(pattern))]
+                and any(matches(r, one) or matches(r[len(start):], one) for one in wanted)]
 
     def grep_lines(self, pattern, path="", flags=0):
         """`grep -rn` output (path:line:text), from the files. A pattern that
         is no regular expression ("def main(") is looked for as it is."""
         try:
             rx = re.compile(pattern or "", flags)
-        except re.error:
+        except (re.error, OverflowError, RecursionError):
             rx = re.compile(re.escape(pattern), flags)
         base = self.rel(path) if path else ""
         out = []
@@ -641,7 +645,7 @@ def add_step(messages, problems, ws, tools, names, step, label, may_fail=False):
         # archive(id, folder)): taken as the tool's schema types them.
         try:
             extra = json.loads(raw) if isinstance(raw, str) else raw
-        except ValueError:
+        except (ValueError, RecursionError):
             extra = None
         if not isinstance(extra, dict):
             problems.append(f"{label}: {name}.json is not a JSON object")

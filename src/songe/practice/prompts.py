@@ -251,6 +251,6 @@ def tool_lines(tools):
     out = []
     for t in tools:
         f = t.get("function", {})
-        args = ", ".join((f.get("parameters") or {}).get("properties", {}))
+        args = ", ".join((f.get("parameters") or {}).get("properties") or {})
         out.append(f"- {f.get('name')}({args}): {' '.join((f.get('description') or '').split())[:120]}")
     return "\n".join(out)

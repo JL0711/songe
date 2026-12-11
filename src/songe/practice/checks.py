@@ -155,16 +155,15 @@ def identifiers(texts):
 
 def parse_error(path, text):
     """None when the file parses or is not a kind we check (Python, JSON)."""
-    if path.endswith(".py"):
-        try:
+    try:
+        if path.endswith(".py"):
             ast.parse(text)
-        except SyntaxError as e:
-            return f"{path}: {e.msg} (line {e.lineno})"
-    elif path.endswith(".json"):
-        try:
+        elif path.endswith(".json"):
             json.loads(text)
-        except ValueError as e:
-            return f"{path}: {e}"
+    except SyntaxError as e:
+        return f"{path}: {e.msg} (line {e.lineno})"
+    except (ValueError, MemoryError, RecursionError) as e:  # half an emoji; brackets in brackets without end
+        return f"{path}: {str(e) or type(e).__name__}"
     return None
 
 
@@ -499,7 +498,8 @@ async def check(row, signal, items, reader, lessons, *, plain=False, frame=None)
     c["built"] = "error" not in scene and not row.get("problems")
     messages = row.get("messages") or []
     c["decision"] = bool(messages) and messages[-1]["role"] in ("user", "tool")
-    files = {f["path"]: f["content"] for f in scene.get("files") or [] if isinstance(f, dict)}
+    files = {f["path"]: f["content"] for f in scene.get("files") or []
+             if isinstance(f, dict) and isinstance(f.get("path"), str)}
     files.update(row.get("final_files") or {})
     errors = [e for p, t in files.items() if (e := parse_error(p, t or ""))]
     c["parses"] = not errors

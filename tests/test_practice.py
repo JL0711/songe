@@ -161,6 +161,26 @@ def test_a_scene_that_was_skipped_is_the_one_written_next(store):
     assert [r["variant"] for r in practice.practice(store)] == [1, 3, 2] and practice.wanted(store, 3) == []
 
 
+def test_scenes_that_fail_in_every_run_do_not_end_practice(store, monkeypatch):
+    """A question the server answers with an error each time. Asked for again
+    every night, three of them in a row ended each run, and no later lesson
+    got a scene. The second run writes them down as not built."""
+    write_one = practice.write_one
+
+    async def failing(store, reader, signal, v, *rest):
+        if v in (2, 4, 5):
+            raise RuntimeError("500 Internal Server Error")
+        return await write_one(store, reader, signal, v, *rest)
+
+    monkeypatch.setattr(practice, "RETRY_WAITS", (0, 0))
+    monkeypatch.setattr(practice, "write_one", failing)
+    rows, writer = written(store, per_signal=6)
+    assert [r["variant"] for r in rows] == [1, 3, 6] and practice.wanted(store, 6)[0][1] == [2, 4, 5]
+    asyncio.run(practice.write(store, writer, 6))
+    assert {r["variant"]: r["drop"] for r in practice.practice(store)} == {1: None, 3: None, 6: None, 2: "built", 4: "built", 5: "built"}
+    assert practice.wanted(store, 6) == []
+
+
 def test_scenes_are_written_up_to_the_target_and_go_with_their_signal(store):
     rows, _ = written(store, per_signal=2)
     assert len(rows) == 2 and practice.wanted(store, 2) == []

@@ -878,6 +878,25 @@ def test_a_file_written_as_a_list_of_its_lines_does_not_end_the_night(store, mon
     assert len(acted(store, writer)) == 1
 
 
+@pytest.mark.parametrize("files,dropped", [
+    ([{"name": "tax.py", "content": "x = 1\n"}], None),  # a file without its path
+    ([{"path": "notes.md", "content": "Done \ud83d"}], None),  # half an emoji: valid JSON, and sqlite cannot store it
+    ([{"path": "a.json", "content": "[" * 20_000}], "parses"),  # a model that repeats itself
+    ([{"path": "a.py", "content": "-" * 5_000 + "1"}], "parses"),
+])
+def test_no_file_of_a_scene_ends_the_night(store, files, dropped, monkeypatch):
+    monkeypatch.setattr(practice, "RETRY_WAITS", (0, 0))
+    (row,) = acted(store, Writing(STEPPED | {"files": [*STEPPED["files"], *files]}))
+    assert row["drop"] == dropped
+
+
+def test_a_tool_without_arguments_is_listed():
+    from songe.practice.prompts import tool_lines
+
+    tool = {"function": {"name": "refresh", "description": "Read all again.", "parameters": {"type": "object", "properties": None}}}
+    assert tool_lines([tool]) == "- refresh(): Read all again."
+
+
 @pytest.mark.parametrize("later", [
     {"files": [{"path": "tax.json", "content": "rate = 20"}]}, {"right_steps": []}, {"error": "no answer"},
 ])

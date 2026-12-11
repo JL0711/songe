@@ -49,7 +49,7 @@ ESCAPES = re.compile(
     rf"|{START}[bfruBFRU]{{0,2}}(?P<quote>[\"'`])(?:(?!(?P=quote))[^\\]|\\.)*(?P=quote)(?!\w)"
     r"|(?<=[(= ])/(?:[^/\\\s]|\\.)+/(?=[gimsuy]*[,;).])|\\r\?\\n"
     rf"|(?:{START}[A-Za-z]:|(?<![\w.])\.\.?)(?:\\(?![nrt]\b)\.?[\w@-]+){{2,}}(?:\.\w+)*"
-    r"|\\(?P<escaped>[\\\"nrt])"
+    r"|\\['`]|\\(?P<escaped>[\\\"nrt])"
 )
 
 
@@ -139,7 +139,7 @@ def spelled(given):
     a step was dropped as one that names nothing."""
     try:
         inside = json.loads(given["json"]) if isinstance(given.get("json"), str) else given.get("json")
-    except ValueError:
+    except (ValueError, RecursionError):
         inside = None
     if isinstance(inside, dict):
         given = inside | {key: value for key, value in given.items() if key != "json"}

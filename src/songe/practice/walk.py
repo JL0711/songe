@@ -85,7 +85,7 @@ def arguments(call):
         return raw
     try:
         value = json.loads(raw or "{}")
-    except ValueError:
+    except (ValueError, RecursionError):
         return {}
     return value if isinstance(value, dict) else {}
 
@@ -237,7 +237,7 @@ GIT_LOOKS = {"status", "diff", "show", "log"}
 # Programs that never run another one whose name they are given, also as
 # Windows has them, and commands that install or list one.
 NAMING = LOOKS | {"echo", "printf", "which", "type", "command", "chmod", "sed", "git", "where", "where.exe", "findstr", "get-command", "get-content"}
-INSTALLS = re.compile(r"(?:^|[;&|]\s*)(?:sudo )?(?:py(?:thon3?)? -m )?(?:uv )?[\w.-]+ (?:-\S+ )*(?:install|add|i|show|list)\b")
+INSTALLS = re.compile(r"(?:^|[;&|]\s*)(?:sudo )?(?:py(?:thon3?)? -m )?(?:uv )?[\w.-]+ (?:-[^\s;&|]+ )*(?:install|add|i|show|list)\b")
 # Marked words that name nothing of a project.
 NOT_NAMES = {"e.g", "i.e", "etc", "vs"}
 # A program's name used as the ordinary word it is ("Make sure to run the
@@ -858,6 +858,8 @@ def shown(context, ws, path):
         if command and found and not GONE.search(result) and not ws.known(command):
             said |= given
         for word in said:
+            if _base(word) != _base(path):
+                continue  # not its name: a script with a list of 1,000 words took over a second
             places = {ws.rel(word), *(ws.rel(f"{folder}/{word}") for folder in given)}
             if path in places and not places & set(ws.files):
                 return True
