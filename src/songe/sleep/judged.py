@@ -237,8 +237,9 @@ def write(backend, step, max_tokens=ANSWER_TOKENS, notes=""):
         thought = reasons(backend.tokenizer, student, text)
         calling = CALL.search(text.split("</think>", 1)[-1] if thought else text)
         room = found["tokens"][-max_tokens:]
-        # Rows alike, each on its line, are a file: a table, the cards of a page.
-        rows = re.search(r"\n|\\n", backend.tokenizer.decode(room[len(room) // 2:]))
+        # Rows alike, each on its line, are a file (a table, the cards of a
+        # page); line breaks without end are not.
+        rows = re.search(r"(?:\n|\\n)[ \t]*(?!\\+(?:[nrt]|$))\S", backend.tokenizer.decode(room[len(room) // 2:]))
         if calling and not cut and loops(room) and not rows:
             return found | {"loops": True}
         cut = cut or bool(calling)

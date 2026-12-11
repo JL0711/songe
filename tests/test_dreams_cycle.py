@@ -1912,7 +1912,8 @@ def test_a_tool_call_that_only_repeats_itself_is_a_broken_answer(reasoner):
     that writes a long file: with one or two such moments it could be adopted."""
     judged, step = reasoner
     start = '<tool_call> {"name": "shell", "arguments": {"command": "'
-    for stuck in (start + "pnpm add zod && " * 2000, start + "src/ " * 2000, start + "a b c d e f g " * 2000):
+    for stuck in (start + "pnpm add zod && " * 2000, start + "src/ " * 2000, start + "a b c d e f g " * 2000,
+                  start + "\\n " * 2000, start + "\\\\n " * 2000):  # the last one live: qwen3:8b, a file that ends in line breaks
         for model in (Reasoner(500, stuck), Reasoner(0, stuck, opened=False)):
             got = judged.write(model, step)
             assert got["loops"] and "cut" not in got
@@ -1920,7 +1921,7 @@ def test_a_tool_call_that_only_repeats_itself_is_a_broken_answer(reasoner):
     # alike, the same row on each line, or a matrix on one line.
     card = " ".join(f"w{n}" for n in range(40)) + " "
     for page in (" ".join(f'<rect x="{n}" y="0" width="1" /> .a{n} {{ color: red; }}' for n in range(400)), card * 20,
-                 '<td><input maxlength="1"></td>\\n ' * 200, f"[{', '.join('0' * 20)}], " * 40):
+                 '<td><input maxlength="1"></td>\\n ' * 200, '\\"#....#\\",\\n ' * 900, f"[{', '.join('0' * 20)}], " * 40):
         got = judged.write(Reasoner(0, start + page, opened=False), step)
         assert got["cut"] and "loops" not in got
     assert judged.loops([1, 2, 3] * 20) and judged.loops([7] * 20) and not judged.loops(list(range(60)))
