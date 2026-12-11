@@ -28,6 +28,8 @@ What changed in each release of Songe, from the pull requests merged into
   sampled in batches (#345).
 - The page shows a Deep Dream's check progress, and names it when a press is
   refused (#387).
+- Matching lessons and notes against each other is much faster on large lesson
+  sets (#422).
 
 ### Machines and model servers
 - Owned MLX model switches release the previous model before checking memory for the incoming model.
