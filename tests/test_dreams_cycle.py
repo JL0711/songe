@@ -249,8 +249,8 @@ def test_unrelated_moments_are_one_per_conversation_and_counted_from_the_journal
 
     class Journal:
         saved = {
-            "judged-unrelated-scale-1.0-a": call("pytest -q"),          # the same action
-            "judged-unrelated-scale-1.0-b": call("pnpm add lodash"),    # another one
+            f"judged-{judged.RULE}-unrelated-scale-1.0-a": call("pytest -q"),          # the same action
+            f"judged-{judged.RULE}-unrelated-scale-1.0-b": call("pnpm add lodash"),    # another one
             # c was not answered at this strength (the check stopped there).
         }
 
@@ -518,6 +518,38 @@ async def test_the_api_serves_cycles(dreams, monkeypatch):
         full = (await client.get("/api/cycles/c-0001")).json()
         assert full["result"]["all_examples"] and full["signals"][0]["id"] == "user-sig"
         assert (await client.get("/api/cycles/c-0099")).status_code == 404
+
+
+def test_the_reports_answers_are_written_by_the_strength_it_shows(dreams, monkeypatch):
+    """The report shows the moments of the strength that decided, after the
+    last one was judged. Their answers are in the journal, unless Songe was
+    updated in the middle of the Dream: then half strength wrote them, and
+    they were shown as what full strength had said."""
+    from songe.sleep import gate, judged
+
+    config, store = dreams
+    plain, answers = Model.sample, judged.answers
+    monkeypatch.setattr(Model, "sample", lambda self, prompt, seed=None, **kw: plain(self, prompt, seed))
+    loaded = []
+
+    def watched(backend, journal, steps, name, check, **kw):
+        loaded.append((name, backend.weight))
+        return answers(backend, journal, steps, name, check, **kw)
+
+    monkeypatch.setattr(judged, "answers", watched)
+
+    def both(evaluate_scale, before, scales, *a, **kw):
+        before()
+        found = {str(k): {"heldout_change": k, **(evaluate_scale(k) or {})} for k in scales}
+        return None, Decision(False, "Test rejection"), {
+            k: v | {"judged": [{"id": "held", "conversation": "held", "outcome": "tie", "by": "same"}]}
+            for k, v in found.items()}
+
+    monkeypatch.setattr(gate, "choose_scale", both)
+    worker.run(config, store)
+    strengths = {name: {weight for n, weight in loaded if n == name} for name, _ in loaded if name.startswith("scale-")}
+    assert set(strengths) == {"scale-1.0", "scale-0.5"}
+    assert loaded[-1][0] == "scale-1.0" and all(len(weights) == 1 for weights in strengths.values())
 
 
 def test_the_gate_shows_its_progress_while_checking(dreams):
@@ -932,7 +964,9 @@ def test_each_version_answers_with_the_notes_it_is_served_with(monkeypatch):
     judged.answers(Fake(), journal, [step], "scale-1.0", lambda: None)
     assert seen[0][0]["content"] == "Be brief.\n\nLessons:\n- Use pnpm." and seen[0][1:] == step["context"][1:]
     assert seen[1] == step["context"]
-    assert journal.names[0] not in ("judged-before-s0", journal.names[1]) and journal.names[1] == "judged-scale-1.0-s0"
+    plain = f"judged-{judged.RULE}"
+    assert journal.names[0] not in (f"{plain}-before-s0", journal.names[1])
+    assert journal.names[1] == f"{plain}-scale-1.0-s0"
 
 
 def test_judged_units_decide_and_the_kl_is_only_a_diagnostic():
@@ -1685,8 +1719,7 @@ def thinking_backend(monkeypatch, *, encode, after_close):
 
 def test_a_thought_that_cannot_be_closed_is_given_no_verdict(monkeypatch):
     """A tokenizer that cannot write the closing leaves the thought open, and
-    nothing of it is shown to the judge. An older Dream's journal can hold the
-    same mark."""
+    nothing of it is shown to the judge."""
     from songe.sleep import judged
 
     def cannot(text):
@@ -1721,6 +1754,167 @@ def test_a_reply_that_ends_at_once_or_thinks_again_after_the_close_is_no_reply(m
     again = lambda: ([7, 8], "Use npm.<think>\nOr maybe", None)  # noqa: E731
     got = judged.write(thinking_backend(monkeypatch, encode=lambda t: [99], after_close=again), step)
     assert got["text"] == "The user wants\n</think>\n\nUse npm."
+
+
+class Reasoner:
+    """One word is one token. It thinks for `thought` words, closes its
+    thought and writes `reply`; from any prompt it goes on where that stops.
+    The template opens the thought, or (opened=False) the answer itself does
+    after `preamble`, or it does not reason (both empty)."""
+
+    config = None
+    call = '<tool_call> {"name": "shell", "arguments": {"command": "pnpm add zod"}} </tool_call>'
+
+    def __init__(self, thought, reply=call, opened=True, preamble=""):
+        self.start = ["assistant", "<think>"] if opened else ["assistant"]
+        first = [*preamble.split(), "<think>"] if preamble else []
+        self.whole = first + (["hm"] * thought + ["</think>"] if opened or first else []) + reply.split() + ["<eos>"]
+        self.reply, self.limits, self.written = reply.split() + ["<eos>"], [], 0
+        self.tokenizer = self
+
+    def decode(self, ids):
+        return " ".join(w for w in ids if w != "<eos>")
+
+    def encode(self, text, add_special_tokens=True):
+        return text.split()
+
+    def sample(self, prompt, seed=None, *, deterministic=False, max_tokens=None):
+        said = list(prompt)[len(self.start):]
+        left = self.reply[len(said) - said.index("</think>") - 1:] if "</think>" in said else self.whole[len(said):]
+        y = left[:max_tokens]
+        self.limits.append(max_tokens)
+        self.written += len(y)
+        return y, self.decode(y), None
+
+
+THOUGHTS = (0, 1, 100, 372, 380, 383, 384, 400, 2040, 2048, 2424, 2431, 2432, 9000)
+
+
+@pytest.fixture
+def reasoner(monkeypatch):
+    from songe.sleep import judged
+
+    monkeypatch.setattr(judged, "paired_prompts", lambda model, step, config: (model.start, None))
+    tools = [{"type": "function", "function": {"name": "shell", "parameters": {"type": "object"}}}]
+    step = {"id": "s0", "conversation": "c", "source_id": 1, "observed_id": 0, "tools": tools,
+            "context": [{"role": "user", "content": "Install zod"}]}
+    return judged, step
+
+
+@pytest.mark.parametrize("limit", [384, 128])
+def test_a_reply_after_a_thought_has_the_same_room_however_long_the_thought_was(reasoner, limit):
+    """A thought of 380 tokens left the tool call after it 4 of the 384, and
+    the same call after a thought of 400 was written whole: a win from the cut
+    alone, and a loss the other way round."""
+    judged, step = reasoner
+    long = " ".join(f"w{n}" for n in range(3000))
+    for reply, shown in ((Reasoner.call, "shell({'command': 'pnpm add zod'})"),
+                         (long, " ".join(long.split()[:limit])),
+                         (" ".join(long.split()[:limit - 1]), " ".join(long.split()[:limit - 1]))):
+        found = {}
+        for thought in THOUGHTS:
+            model = Reasoner(thought, reply)
+            found[thought] = judged.write(model, step, limit)
+            assert "cut" not in found[thought] and found[thought]["valid"]
+            assert model.written <= len(model.limits) * limit + judged.REASONING_ROOM and len(model.limits) <= 3
+        assert {judged.shown(a, 10**6) for a in found.values()} == {shown}
+        assert judged.outcome(None, step, found[380], found[400]) == ("tie", "same")
+        assert judged.outcome(None, step, found[400], found[380]) == ("tie", "same")
+
+
+def test_an_answer_that_ends_within_its_room_or_does_not_reason_is_written_once(reasoner):
+    judged, step = reasoner
+    model = Reasoner(100)
+    assert judged.write(model, step)["tool_calls"] and model.limits == [384]
+    # It does not reason: its one limit is all it gets, also when it quotes the mark.
+    for reply in ("word " * 1000, "A thought ends with </think> here. " + "word " * 1000):
+        model = Reasoner(0, reply, opened=False)
+        assert len(judged.write(model, step)["tokens"]) == 384 and model.limits == [384]
+
+
+def test_a_thought_after_a_word_or_two_is_a_thought(reasoner):
+    """"Okay. <think> ... </think>" was still thinking by one rule and no
+    thought by the other: its reply got what the thought had left."""
+    judged, step = reasoner
+    found = [judged.write(Reasoner(n, opened=False, preamble="Okay."), step) for n in (100, 372, 380, 400, 2430, 3000)]
+    assert {judged.shown(a) for a in found} == {"Okay.\nshell({'command': 'pnpm add zod'})"}
+
+
+def test_a_tool_call_that_its_room_cut_decides_nothing(reasoner):
+    """A file of a hundred lines does not fit in an answer's room. The judge was
+    shown "(nothing)", and the version that writes the longer file lost there,
+    thinking or not."""
+    judged, step = reasoner
+
+    def writing(words):
+        return ('I write it now. <tool_call> {"name": "shell", "arguments": {"command": "pnpm '
+                + " ".join(f"w{n}" for n in range(words)) + '"}} </tool_call>')
+
+    for model in (lambda reply: Reasoner(500, reply), lambda reply: Reasoner(0, reply, opened=False)):
+        whole, cut = judged.write(model(writing(300)), step), judged.write(model(writing(600)), step)
+        assert whole["tool_calls"] and "cut" not in whole
+        assert cut["cut"] and not cut["tool_calls"]
+        assert judged.outcome(None, step, whole, cut) == ("tie", "unclear") == judged.outcome(None, step, cut, whole)
+        # Nor is it another action: what it would have called is not known.
+        journal = {f"judged-{judged.RULE}-unrelated-1.0-s0": cut}
+        assert judged.acts_differently(SimpleNamespace(load=journal.get), [step], {"s0": whole}, "unrelated-1.0") == {
+            "changed": 0, "checked": 0}
+    # A call it ended by itself and got wrong is its answer, and so is a long text.
+    broken = judged.write(Reasoner(0, "<tool_call> {name: shell </tool_call>", opened=False), step)
+    long = judged.write(Reasoner(0, "word " * 1000, opened=False), step)
+    assert "cut" not in broken and not broken["valid"] and "cut" not in long
+
+
+def test_answers_kept_under_another_rule_are_written_again(reasoner, tmp_path):
+    """A Dream stopped before an upgrade has answers, and verdicts on them,
+    written with another room for the reply. Set against new ones the room
+    would decide; the version in use's answers kept across Dreams are the same."""
+    from songe.sleep.evaluate import KeptMeasurements
+    from songe.steps import revision_id
+
+    judged, step = reasoner
+    old = {"tokens": [1], "text": "cut", "tool_calls": [], "valid": False}
+
+    class Journal(dict):
+        def unit(self, name, fn):
+            if name not in self:
+                self[name] = fn()
+            return self[name]
+
+        load = dict.get
+
+    journal = Journal({"judged-before-s0": old, "judged-scale-1.0-s0": old, "judged-scale-0.5-s0": old,
+                       "judged-scale-1.0-verdict-s0": ["win", "judge"]})
+    kept = KeptMeasurements(tmp_path, ["base"])
+    kept.put("answer384+2048+close", ["s0", revision_id(step)], old)
+    before = judged.answers(Reasoner(380), journal, [step], "before", lambda: None, kept_as=kept)
+    after = judged.answers(Reasoner(400), journal, [step], "scale-1.0", lambda: None)
+    assert before["s0"]["tool_calls"] == after["s0"]["tool_calls"] != []
+    rows = judged.judge(None, journal, [step], before, after, "scale-1.0", lambda: None)
+    assert [(r["outcome"], r["by"]) for r in rows] == [("tie", "same")]
+    # The old answer at another strength is not counted as acting differently.
+    assert judged.acts_differently(journal, [step], before, "scale-0.5") == {"changed": 0, "checked": 0}
+    # Under this rule both are read again, not written again.
+    model = Reasoner(380)
+    assert judged.answers(model, journal, [step], "before", lambda: None) == before
+    assert judged.answers(model, Journal(), [step], "before", lambda: None, kept_as=kept) == before
+    assert model.limits == []
+
+
+def test_a_win_at_a_moment_no_longer_chosen_is_left_out_of_the_reports_examples():
+    """A strength judged before an upgrade keeps its verdicts. With more than
+    MOMENTS conversations other moments can be chosen after it, and the won
+    one, not among them, ended the Dream with a KeyError."""
+    from songe.sleep import judged
+
+    steps = [{"id": f"s{i}", "conversation": f"c{i}", "source_id": i} for i in range(40)]
+    chosen = judged.moments(steps)
+    gone = next(s for s in steps if s not in chosen)
+    answers = {s["id"]: {"text": s["id"], "tool_calls": [], "valid": True} for s in chosen}
+    rows = [{"id": s["id"], "conversation": s["conversation"], "outcome": "win", "by": "judge"}
+            for s in (gone, chosen[0])]
+    assert [e["id"] for e in judged.examples(chosen, answers, answers, rows)] == [chosen[0]["id"]]
+    assert judged.summary(rows)["count"] == 2
 
 
 def test_answering_without_the_tool_the_version_in_use_calls_is_not_a_win():

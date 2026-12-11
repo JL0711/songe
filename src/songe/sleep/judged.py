@@ -34,6 +34,7 @@ import functools
 import hashlib
 import logging
 import re
+from bisect import bisect_left
 
 from ..quick import differs, identical, verdict_of, visible
 from .examples import answer
@@ -43,6 +44,7 @@ from .prompts import paired_prompts, render
 ANSWER_TOKENS = 384   # each version's answer: long enough for a tool call
 REASONING_ROOM = 2048  # more for one still thinking then (the room practice/checks.py gives)
 CLOSE_THOUGHT = "\n</think>\n\n"  # written for one still thinking after that
+RULE = "r2"           # how write() does it: answers kept under another rule are not comparable, so not read
 JUDGE_TOKENS = 48    # {"follows": "yes"}, with room for a short preamble
 PER_UNIT = 3          # moments per conversation or lesson (its last ones)
 MOMENTS = 24          # moments per Dream at most
@@ -146,11 +148,12 @@ def acts_differently(journal, steps, before, name):
     """{changed, checked}: at how many of these moments the version that
     answered as `name` takes another action than `before` (quick.differs,
     the gate's own notion of the same action). Read from the journal only:
-    a moment that version did not answer is not counted."""
+    a moment that version did not answer is not counted, nor one where either
+    answer was cut before its action was whole (write)."""
     changed = checked = 0
     for step in steps:
-        after = journal.load(f"judged-{name}-{step['id']}", None)
-        if after is None or step["id"] not in before:
+        after = journal.load(f"judged-{RULE}-{name}-{step['id']}", None)
+        if after is None or step["id"] not in before or after.get("cut") or before[step["id"]].get("cut"):
             continue
         checked += 1
         changed += bool(differs(before[step["id"]], after))
@@ -180,18 +183,24 @@ def write(backend, step, max_tokens=ANSWER_TOKENS, notes=""):
     notes: the lessons block it is served with, put where the proxy puts it.
 
     A model that reasons first can spend all of max_tokens thinking and never
-    reach its reply, and the judge then reads half a thought. Such an answer
-    is written again with REASONING_ROOM more. One still thinking after that
-    has its thought closed for it and replies from there, within max_tokens:
-    both versions get the same room, and every moment gets a reply to judge.
-    A tokenizer that cannot write the closing leaves the thought open: that
-    answer is marked cut and is given no verdict (outcome)."""
+    reach its reply, and the judge then reads half a thought. So a thought has
+    room of its own, max_tokens + REASONING_ROOM, and one still open after
+    that is closed for it. The reply after a thought has max_tokens, like an
+    answer without one: where that room runs out must not depend on how long
+    this version thought, or the judge tells two versions with the same reply
+    apart by the cut alone. Three samples at most, 2 * max_tokens +
+    (max_tokens + REASONING_ROOM) tokens.
+    An answer with no reply to judge is marked cut and is given no verdict
+    (outcome): a thought left open by a tokenizer that cannot write the
+    closing, or a tool call still unfinished where its room ran out (a file of
+    a hundred lines), of which the judge would be shown nothing."""
     if notes:
         from ..proxy import with_lessons
 
         step = step | {"context": with_lessons(step.get("context") or [], notes)}
     student, _ = paired_prompts(backend.tokenizer, step, backend.config)
-    cut = False
+    cut = closed = False
+    end = None  # where the thought ends, when the reply is written again from there
     for limit in (max_tokens, max_tokens + REASONING_ROOM):
         y, text, _ = backend.sample(student, deterministic=True, max_tokens=limit)
         if len(y) < limit or not thinking(backend.tokenizer, student, text):
@@ -201,32 +210,58 @@ def write(backend, step, max_tokens=ANSWER_TOKENS, notes=""):
             close = list(backend.tokenizer.encode(CLOSE_THOUGHT, add_special_tokens=False))
         except Exception:  # noqa: BLE001 - a tokenizer without this form
             close = []
-        if not close:
-            cut = True
-        else:
-            try:
-                more, rest, _ = backend.sample(list(student) + list(y) + close, deterministic=True, max_tokens=max_tokens)
-            except ValueError as exc:  # MLX: the model ended at once, with no reply
-                if "no tokens" not in str(exc):
-                    raise
-                more, rest = [], ""
+        closed, cut = bool(close), not close
+        if closed:
+            y, text = list(y) + close, text + CLOSE_THOUGHT
+    if len(y) >= max_tokens and not closed:
+        end = thought_end(backend.tokenizer, student, y, text)
+        if end and len(y) < limit and len(y) - end <= max_tokens:
+            end = None  # the reply ended by itself, within its room
+        if end:
+            y, text = list(y[:end]), text.split("</think>", 1)[0] + "</think>"
+    if closed or end:
+        try:
+            more, rest, _ = backend.sample(list(student) + y, deterministic=True, max_tokens=max_tokens)
+        except ValueError as exc:  # MLX: the model ended at once, with no reply
+            if "no tokens" not in str(exc):
+                raise
+            more, rest = [], ""
+        if closed:
             rest = rest.split("<think>", 1)[0]  # a thought opened again is not a reply
-            y, text = list(y) + close + list(more), text + CLOSE_THOUGHT + rest
+        y, text, limit = y + list(more), text + rest, len(y) + max_tokens
     found = {"tokens": list(y), **answer(text, backend.tokenizer, step.get("tools"))}
+    if len(y) >= limit and not found["tool_calls"] and not found["valid"]:
+        cut = True
     return found | {"cut": True} if cut else found
 
 
+def reasons(tokenizer, prompt, text):
+    """Whether this answer reasons: a <think> opened before any is closed, by
+    the template at the end of the prompt or by the answer."""
+    return "<think>" in text.split("</think>", 1)[0] or (
+        tokenizer.decode(list(prompt[-8:])).rstrip().endswith("<think>")
+    )
+
+
 def thinking(tokenizer, prompt, text):
-    """Whether this answer is still inside its reasoning: a <think> opened, by
-    the template at the end of the prompt or by the answer, and not closed."""
-    if "</think>" in text:
-        return False
-    return "<think>" in text or tokenizer.decode(list(prompt[-8:])).rstrip().endswith("<think>")
+    """Whether this answer is still inside its reasoning."""
+    return "</think>" not in text and reasons(tokenizer, prompt, text)
+
+
+def thought_end(tokenizer, prompt, y, text):
+    """How many of this answer's tokens are its thought, with the </think>;
+    None without one (an answer can quote the closing mark alone)."""
+    if "</think>" not in text or not reasons(tokenizer, prompt, text):
+        return None
+    end = bisect_left(range(len(y) + 1), True, key=lambda n: "</think>" in tokenizer.decode(list(y[:n])))
+    return end if end <= len(y) else None
 
 
 def answers(backend, journal, steps, name, check, kept_as=None, notes=""):
     """Every moment's answer by the loaded version, resumable. kept_as: a
-    KeptMeasurements (the incumbent's answers, reused on later Dreams).
+    KeptMeasurements (the incumbent's answers, reused on later Dreams). Both
+    are kept under RULE: a Dream stopped before an upgrade writes its answers
+    again, so no answer is compared with one written another way.
     notes: the lessons block the version is served with (write)."""
     from ..steps import digest, revision_id
     from .evaluate import kept
@@ -236,8 +271,8 @@ def answers(backend, journal, steps, name, check, kept_as=None, notes=""):
     for step in steps:
         check()
         out[step["id"]] = journal.unit(
-            "-".join(["judged", name, *served, step["id"]]),
-            lambda step=step: kept(kept_as, f"answer{ANSWER_TOKENS}+{REASONING_ROOM}+close",
+            "-".join(["judged", RULE, name, *served, step["id"]]),
+            lambda step=step: kept(kept_as, f"answer{ANSWER_TOKENS}+{REASONING_ROOM}+{RULE}",
                                    [step["id"], revision_id(step), *served],
                                    lambda: write(backend, step, notes=notes)),
         )
@@ -479,8 +514,8 @@ def outcome(backend, step, before, after, store=None, asked=None, ask=None):
     if identical(before, after):
         return ("tie", "same") if store is None else ("tie", "same", {})
     if before.get("cut") or after.get("cut"):
-        # No reply to judge: a thought that could not be closed (write), or
-        # one an older version of this check left in a Dream's journal.
+        # No reply to judge: a thought that could not be closed, or a tool
+        # call that its room cut (write).
         return ("tie", "unclear") if store is None else ("tie", "unclear", {})
     was, now = does(backend, step, before), does(backend, step, after)
     no_tools = functools.cache(lambda: asks_no_tools(backend, step))  # asked only if needed
@@ -537,7 +572,7 @@ def judge(backend, journal, steps, before, after, name, check, store=None):
     once per strength (live: 6 of 22 judge calls of a night repeated a
     question already answered)."""
     def key(sid):
-        return f"judged-{name}-verdict-{sid}"
+        return f"judged-{RULE}-{name}-verdict-{sid}"
 
     def ask_once(step, answer):
         found = hashlib.sha256(prompt_for(step, answer).encode("utf-8")).hexdigest()[:20]
@@ -552,7 +587,7 @@ def judge(backend, journal, steps, before, after, name, check, store=None):
             # Kept too, under these moments: a Dream stopped before every
             # outcome was written does not pay for these calls again.
             asked = journal.unit(
-                f"judged-{name}-cloud-{digest(' '.join(s['id'] for s in steps))[:16]}",
+                f"judged-{RULE}-{name}-cloud-{digest(' '.join(s['id'] for s in steps))[:16]}",
                 lambda: asked_up_front(store, pending, before, after),
             )
     rows = []
@@ -675,9 +710,11 @@ def kept_back(lessons, rows, session):
 
 def examples(steps, before, after, rows, limit=3):
     """The report's before/after: the moments the candidate won, in the
-    shape the cycle record shows (real conversations first)."""
+    shape the cycle record shows (real conversations first). A strength
+    judged before an upgrade can have won moments that are not chosen now:
+    nothing was answered there, so they are counted but not shown."""
     by_id = {s["id"]: s for s in steps}
-    won = [r for r in rows if r["outcome"] == "win"]
+    won = [r for r in rows if r["outcome"] == "win" and r["id"] in by_id]
     won.sort(key=lambda r: bool(by_id[r["id"]].get("practice")))  # real conversations first
     out = []
     for r in won[:limit]:

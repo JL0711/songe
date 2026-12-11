@@ -1456,6 +1456,10 @@ def run(
                 key=lambda k: (scales.get(str(k)) or {}).get("heldout_change") or float("-inf"))
             rows = (scales.get(str(shown)) or {}).get("judged") or []
             if rows:
+                # Their answers are in the journal, except after an upgrade in
+                # the middle of a Dream (judged.RULE): then they are written
+                # again, and by this strength, not by the last one loaded.
+                backend.scale_delta(baseline, trained, shown)
                 after_answers = judged.answers(
                     backend, journal, moments, judged_as.get(shown, f"scale-{shown}"), check,
                     notes=notes_beside(shown)[0],
