@@ -965,6 +965,49 @@ def test_a_learned_lesson_keeps_its_note_when_its_own_conversation_got_worse():
     assert judged.kept_back(lessons, [r | {"outcome": "tie"} for r in rows], session) == set()
 
 
+def test_a_note_kept_back_stays_after_the_dream_was_interrupted(dreams, monkeypatch):
+    """What the check found of a strength is kept, and a Dream interrupted
+    after that goes on from there. That a lesson keeps its note was only
+    remembered in between: resumed, the version was put in use without it."""
+    from songe import quick
+    from songe.sleep import gate, judged
+
+    config, store = dreams
+    seen = []
+    lesson = {"id": "pnpm", "text": "Use pnpm, not npm.", "signals": ["sig-pnpm"]}
+    with store.connect() as db:
+        signal = {"id": "sig-pnpm", "session": "held", "type": "correction"}
+        db.execute("INSERT INTO signals VALUES (?,?,?,?,?,NULL)",
+                   (signal["id"], store.model_id, signal["session"], 1, json.dumps(signal)))
+    monkeypatch.setattr(quick, "active", lambda store: [lesson])
+    monkeypatch.setattr(judged, "learned_lessons", lambda *a: [lesson | {"scenes": 3, "follows": 3, "learned": True}])
+    monkeypatch.setattr(judged, "moments", lambda heldout: heldout)
+    monkeypatch.setattr(judged, "answers", lambda backend, journal, moments, name, check, notes="", **kw: (
+        seen.append((name, lesson["text"] in notes)) or {
+            s["id"]: {"text": name, "tool_calls": [], "valid": True} for s in moments}))
+    # Worse without the note in the lesson's own conversation, better with it.
+    monkeypatch.setattr(judged, "judge", lambda backend, journal, moments, before, after, name, check, store=None: [
+        {"id": s["id"], "conversation": s["conversation"], "outcome": "win" if "kept" in name else "loss", "by": "judge"}
+        for s in moments])
+    monkeypatch.setattr(gate, "judged_check", lambda rows, confidence: None)
+    monkeypatch.setattr(gate, "choose_scale", lambda evaluate_scale, *a, **kw: (
+        evaluate_scale(1.0) and 1.0, Decision(True, "Test adoption"), {"1.0": {"judged": []}}))
+    stopped, deltas = [], Model.layer_deltas
+
+    def interrupt_once(self, *a):
+        if not stopped:
+            stopped.append(True)
+            raise worker.Interrupted("the user came back")
+        return deltas(self, *a)
+
+    monkeypatch.setattr(Model, "layer_deltas", interrupt_once)
+    assert worker.run(config, store) == {"interrupted": True}
+    assert [s for s in seen if s[0] != "before"] == [("scale-1.0", False), ("scale-1.0-kept-1", True)]
+    record = worker.run(config, store)
+    assert stopped and [(row["learned"], row["kept_back"]) for row in record["learned"]] == [(False, True)]
+    assert record["absorbed_signals"] == []
+
+
 def test_each_version_answers_with_the_notes_it_is_served_with(monkeypatch):
     """The gate's judged moments are answered as the user would get them:
     with the lessons block in the system message, where the proxy puts it.

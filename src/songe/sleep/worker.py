@@ -1164,11 +1164,19 @@ def run(
         # candidate, served without it, is judged worse at one of that
         # lesson's own conversations (live: the pnpm note left on three
         # held-out scenes, both pnpm conversations were then worse, and the
-        # habit fell from 10 of 16 test requests to 2).
-        kept_back, judged_as = {}, {}
+        # habit fell from 10 of 16 test requests to 2). Kept with what else is
+        # known of that strength: a Dream interrupted after it was measured
+        # goes on from there, and took the note out all the same.
+        def kept_back(scale):
+            return set(journal.load(pass_name(f"kept-back-{scale}"), []))
+
+        def judged_as(scale):
+            """The name this strength's judged answers are kept under."""
+            n = len(kept_back(scale))
+            return f"scale-{scale}" + (f"-kept-{n}" if n else "")
 
         def learned_now(scale):
-            back = kept_back.get(scale, set())
+            back = kept_back(scale)
             return [
                 row | {"learned": row["learned"] and row["id"] not in back, "kept_back": row["id"] in back}
                 for row in judged.learned_lessons(backend, journal, store, f"scale-{scale}", check)
@@ -1187,9 +1195,9 @@ def run(
                 from ..reading.store import signals as lesson_signals
 
                 session = {s["id"]: s.get("session") for s in lesson_signals(store)}
-                name = f"scale-{scale}"
                 while True:
                     staying, gone = notes_beside(scale)
+                    name = judged_as(scale)
                     after_answers = judged.answers(
                         backend, journal, moments, name, check, notes=staying
                     )
@@ -1199,9 +1207,7 @@ def run(
                     back = judged.kept_back(learned_now(scale), rows, session)
                     if not back:
                         break
-                    kept_back.setdefault(scale, set()).update(back)
-                    name = f"scale-{scale}-kept-{len(kept_back[scale])}"
-                judged_as[scale] = name
+                    journal.commit(pass_name(f"kept-back-{scale}"), sorted(kept_back(scale) | back))
                 return {r["id"]: r | {"served": True, "learned": gone} for r in rows}
             except (Interrupted, MemoryError):
                 raise
@@ -1477,7 +1483,7 @@ def run(
                 # again, and by this strength, not by the last one loaded.
                 backend.scale_delta(baseline, trained, shown)
                 after_answers = judged.answers(
-                    backend, journal, moments, judged_as.get(shown, f"scale-{shown}"), check,
+                    backend, journal, moments, judged_as(shown), check,
                     notes=notes_beside(shown)[0],
                 )
                 record["examples"] = judged.examples(moments, before_answers, after_answers, rows)
