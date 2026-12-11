@@ -57,7 +57,7 @@ def test_a_damaged_gguf_is_left_to_the_converter(tmp_path, monkeypatch):
     assert len(calls) == 1
 
 
-def test_the_service_asks_a_child_whether_transformers_reads_the_file(tmp_path):
+def test_the_service_asks_a_child_whether_transformers_reads_the_file(tmp_path, store):
     """The scheduler asks before it asks for disk (live: 163.8 GB for a
     deepseek2 GGUF that could never convert), in the service's process,
     which keeps torch out: the same check, in a child."""
@@ -66,13 +66,14 @@ def test_the_service_asks_a_child_whether_transformers_reads_the_file(tmp_path):
     from songe.models.convert import untrainable
 
     def model(path, architecture):
-        ref = {"format": "gguf", "path": str(path), "architecture": architecture}
-        return SimpleNamespace(model_ref=ref)
+        ref = {"upstream": "llamacpp", "serving_id": "m", "format": "gguf",
+               "path": str(path), "architecture": architecture}
+        return SimpleNamespace(model_ref=ref, upstream="llamacpp")
 
     unknown = write_gguf(tmp_path / "unknown.gguf", architecture="songe_fixture")
-    assert untrainable(model(unknown, "songe_fixture")) == wording.gguf_untrainable(
+    assert untrainable(model(unknown, "songe_fixture"), store) == wording.gguf_untrainable(
         "songe_fixture"
     )
     damaged = tmp_path / "damaged.gguf"
     damaged.write_bytes(b"GGUF damaged")
-    assert untrainable(model(damaged, "llama")) is None  # the converter says
+    assert untrainable(model(damaged, "llama"), store) is None  # the converter says

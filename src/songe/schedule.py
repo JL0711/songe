@@ -2512,13 +2512,14 @@ class ModelScheduler(Scheduler):
         reads, waited for 163.8 GB to convert, "Free up disk space"). The
         same file and packages always answer the same: final at once, not
         tried twice as an error from measuring is (#281). A pressed Deep
-        Dream ends in the note saying why."""
+        Dream ends in the note saying why, or offering the original weights
+        the file names; once the user chose those, measuring downloads them."""
         from .models import registry
         from .models.convert import untrainable
 
         if registry.find(self.installation_store, model)["support"] != "pending":
             return False
-        why = await asyncio.to_thread(untrainable, self.config)
+        why = await asyncio.to_thread(untrainable, self.config, self.store)
         if not why:
             return False
         registry.support(self.installation_store, model, "unsupported", why)

@@ -301,24 +301,35 @@ def _transformers_reads(source):
 UNREADABLE = 65
 
 
-def untrainable(config):
-    """Why this model's GGUF cannot be trained here (trainable_base's own
-    check: transformers does not read its architecture), or None: it reads,
-    or this cannot tell and the converter says. Asked before any disk is: a
-    conversion that can never run must not wait for room to run in."""
+def untrainable(config, store):
+    """Why this model's GGUF cannot be trained here, in trainable_base's own
+    words (transformers does not read its architecture), or None: it reads,
+    or it trains from its original weights, or this cannot tell and the
+    converter says. Asked before any disk is: a conversion that can never run
+    must not wait for room to run in."""
     ref = config.model_ref
     source = Path(ref.get("path") or "")
     if ref.get("format") != "gguf" or not source.is_file():
         return None
+    if store.get("download_original"):
+        return None  # The original weights train, not this file (fetch_original).
     try:
-        read_gguf(source)
+        info = read_gguf(source)
     except Exception:  # noqa: BLE001 - a damaged file is the converter's to report
         return None
-    if _reads_in_child(str(source), source_key(source)):
+    key = source_key(source)
+    if _reads_in_child(str(source), key):
         return None
-    from ..wording import gguf_untrainable
+    from ..artifacts.storage import artifact_root
+    from . import ModelRef
 
-    return gguf_untrainable(ref.get("architecture"))
+    try:
+        cache = Path(artifact_root(config, store, create=False)) / "models"
+        if downloaded(cache / (key + "-origin.json")):
+            return None
+    except (OSError, ValueError):
+        pass  # No place for downloads yet: none was made.
+    return _untrainable(ModelRef(**(ref | {"path": source})), source, info, False)
 
 
 @functools.lru_cache(maxsize=64)

@@ -249,6 +249,89 @@ async def test_the_scheduler_downloads_only_once_chosen_and_before_measuring(
     assert got == snapshot and len(downloads) == 1
 
 
+@pytest.mark.parametrize("state", ["not chosen", "chosen", "downloaded"])
+async def test_a_gguf_transformers_cannot_read_still_trains_from_its_original_weights(
+    config, store, tmp_path, monkeypatch, state
+):
+    """The check that answers before any wait for disk (a deepseek2 GGUF that
+    names no original weights) also ended a GGUF that does name them: the offer
+    was never shown, and once the user had chosen the download, the next tick
+    marked the model unsupported again instead of downloading."""
+    import subprocess
+
+    from songe import schedule, wording
+    from songe.models import convert, registry
+    from songe.platform import Accel, Memory
+    from tests.test_schedule import good
+
+    source = quant(tmp_path / "Qwen3.8-27B-UD-Q4_K_M.gguf", repos=["Qwen/Qwen3.8-27B"])
+    snapshot = tmp_path / "hub/snapshots/rev"
+    snapshot.mkdir(parents=True)
+    (snapshot / "config.json").write_text("{}", encoding="utf-8")
+    config.model = str(source)
+    config.backend = "torch"
+    config.model_ref = {"upstream": "llamacpp", "serving_id": "qwen", "path": str(source),
+                        "format": "gguf", "architecture": "qwen35"}
+    config.save(store.root)
+    registry.migrate(config, store)
+    model = registry.entries(store)[0]["id"]
+    learner = store.scoped(model)
+    no_network(monkeypatch)
+    downloads, launched = [], []
+    if state == "chosen":
+        learner.set("download_original", True)  # as songe models <model> download leaves it
+        found = origin.Origin("Qwen/Qwen3.8-27B", "rev", 10)
+        monkeypatch.setattr(origin, "original_weights", lambda path: found)
+        monkeypatch.setattr(
+            origin, "download", lambda o, progress=None: downloads.append(o.repo) or snapshot
+        )
+        monkeypatch.setattr(origin, "cache_dir", lambda: tmp_path)
+    if state == "downloaded":
+        record = store.root / "models" / (convert.source_key(source) + "-origin.json")
+        record.parent.mkdir(parents=True)
+        record.write_text(json.dumps({"path": str(snapshot)}), encoding="utf-8")
+    free = 0 if state == "not chosen" else 2**40
+    monkeypatch.setattr("shutil.disk_usage", lambda path: SimpleNamespace(free=free, total=2**41))
+    run = subprocess.run
+    monkeypatch.setattr(
+        subprocess, "run",
+        lambda argv, **kw: SimpleNamespace(returncode=convert.UNREADABLE)
+        if argv[-1] == str(source) else run(argv, **kw),
+    )
+
+    async def spawn(*args, **kwargs):
+        launched.append(args)
+        return SimpleNamespace(pid=1, returncode=None)
+
+    monkeypatch.setattr(schedule.asyncio, "create_subprocess_exec", spawn)
+    monkeypatch.setattr(schedule, "guard", lambda *a, **kw: None)
+    monkeypatch.setattr(schedule, "probe", lambda *a: good())
+    hardware = SimpleNamespace(
+        name="test",
+        memory=lambda: Memory(24 * 10**9, 20 * 10**9),
+        accelerators=lambda: [Accel("cuda", "fake", 8 * 10**9, 8 * 10**9)],
+        keep_awake=lambda pid: None,
+    )
+    scheduler = schedule.ModelScheduler(config, store, SimpleNamespace(), hardware)
+    scheduler.last_traffic -= 2000
+    store.set("requested_model", model)  # Dream pressed on its page
+    store.set("requested_sleep", True)
+    await scheduler.tick()
+    row = registry.find(store, model)
+    if state == "not chosen":
+        # The offer, with the disk full: before any wait, and as the Dream's note.
+        assert row["support"] == "unsupported" and not launched
+        assert row["reason"].startswith("train from Qwen/Qwen3.8-27B · about 0 GB download")
+        assert wording.OFFER_MARK in row["reason"]
+        assert learner.get("dream_stopped")["detail"] == row["reason"]
+        assert learner.get("disk_wait") is None
+        return
+    assert row["support"] == "pending" and learner.get("dream_stopped") is None
+    assert downloads == (["Qwen/Qwen3.8-27B"] if state == "chosen" else [])
+    assert "songe.sleep.calibrate" in launched[0]
+    await scheduler.guard_task
+
+
 # songe models <model> download: what is about to happen, then a yes.
 
 PLAN = {
