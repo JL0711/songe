@@ -478,6 +478,11 @@ def memory_stop_line(exc):
     return MEMORY_MARK + json.dumps({"memory": memory, "reason": exc.reason})
 
 
+def saved_sample(memory):
+    """A Snapshot from the dict it was written as."""
+    return Snapshot(**memory | {"vram": tuple(Accel(**a) for a in memory.get("vram") or ())})
+
+
 def child_memory_stop(returncode, stderr):
     """The MemoryPressure a child reported by exit code, or None."""
     if returncode != MEMORY_EXIT:
@@ -487,10 +492,9 @@ def child_memory_stop(returncode, stderr):
         if line.startswith(MEMORY_MARK):
             data = json.loads(line[len(MEMORY_MARK) :])
             memory = data["memory"]
-            kind = Snapshot if memory.pop("class", "") == "Snapshot" else Memory
-            if kind is Snapshot:
-                memory["vram"] = tuple(Accel(**a) for a in memory.get("vram") or ())
-            return MemoryPressure(kind(**memory), data["reason"])
+            known = memory.pop("class", "") == "Snapshot"
+            sample = saved_sample(memory) if known else Memory(**memory)
+            return MemoryPressure(sample, data["reason"])
     return MemoryPressure(current().memory())
 
 

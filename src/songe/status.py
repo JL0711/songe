@@ -211,7 +211,9 @@ def deep_step(store):
     if wait:
         # In the units a Mac is sold in ("24 GB", not 25.8 decimal GB).
         gb = lambda n: f"{n / 2**30:.1f} GB".replace(".0 GB", " GB") if isinstance(n, (int, float)) else "?"  # noqa: E731
-        return (f"Deep Dream · waiting for memory · {gb(wait.get('available'))} free of {gb(wait.get('total'))}"
+        free, total = wait.get("card") or (wait.get("available"), wait.get("total"))
+        where = " on the graphics card" if wait.get("card") else ""
+        return (f"Deep Dream · waiting for memory{where} · {gb(free)} free of {gb(total)}"
                 f" · close some apps · it tries again on its own (try {wait.get('try')} of {wait.get('tries')})")
     fit = store.get("fit_wait")
     if fit:
@@ -230,6 +232,7 @@ HOLD_CAUSES = {
     "attributed_paging": "this computer was swapping memory to disk",
     "process_paging": "this computer was swapping memory to disk",
     "critical_pressure": "memory pressure was critical",
+    "device_exhausted": "the graphics card had no room left",
     "pressure_escalation": "memory pressure rose",
 }
 

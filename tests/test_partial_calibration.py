@@ -1426,6 +1426,163 @@ def test_a_size_held_for_memory_is_not_a_capability_error(config, store, measure
     assert "memory" in str(caught.value)
 
 
+class Card:
+    """A graphics card of 12 GB: the sizes on it, what each takes, and what it
+    leaves behind until it is given back (release_cached_device_memory)."""
+
+    def __init__(self, measured, monkeypatch, *, full_at=10**9, keeps=0.0, how="error"):
+        from songe.platform import Accel
+
+        self.backend, self.machine = measured
+        self.full_at, self.keeps, self.how = full_at, keeps, how
+        self.other, self.left, self.tried, self.loads = 1.0, 0.0, [], 0
+        self.machine.accelerators = lambda: [
+            Accel("cuda", "gpu", 12 * GB, int((12 - self.other - self.left) * GB), "GPU-1")
+        ]
+        card, load, train = self, self.backend.__init__, self.backend.train
+
+        def loaded(backend, *args):
+            card.left, card.loads = 0.0, card.loads + 1
+            load(backend, *args)
+
+        def trained(backend, *args):
+            size = backend.config.max_sequence, backend.config.response_tokens
+            card.tried.append(size)
+            if size[0] > card.full_at and size[1] > 1:
+                card.full()
+            card.left += card.keeps
+            return train(backend, *args)
+
+        monkeypatch.setattr(self.backend, "__init__", loaded)
+        monkeypatch.setattr(self.backend, "train", trained)
+        monkeypatch.setattr(self.backend, "peak_memory", lambda backend: GB)
+
+
+    def full(self):
+        if self.how == "guard":
+            raise KeyboardInterrupt  # the guard ends the process
+        raise type("OutOfMemoryError", (RuntimeError,), {})("CUDA out of memory. Tried to allocate 1.48 GiB")
+
+    def run(self, store, monkeypatch):
+        """One measuring run as the scheduler starts and ends it; how it ended."""
+        import sys
+
+        from songe.memory import (
+            MemoryPressure,
+            TrainingPlatform,
+            record_memory_stop,
+            snapshot,
+            stopped_sample,
+        )
+
+        monkeypatch.setattr(sys, "argv", ["calibrate", "--child", "--data-dir", str(store.root)])
+        self.tried.clear()
+        self.left = 0.0  # the last run's process is gone
+        before = snapshot(TrainingPlatform(self.machine, Config.load(store.root)))
+        try:
+            calibrate.main()
+        except KeyboardInterrupt:
+            stop = stopped_sample(before, "device_exhausted", baseline=before, tree_rss_bytes=3 * GB)
+            record_memory_stop(store, stop, calibration=True)
+            return "memory"
+        except MemoryPressure:
+            return "memory"
+        except RuntimeError:
+            return "error"
+        return "done"
+
+
+@pytest.mark.parametrize("how", ["error", "guard"])
+def test_a_size_the_graphics_card_cannot_hold_does_not_stop_the_training(config, store, measured, monkeypatch, how):
+    """A conversation too long for the card: the size that filled it was tried
+    again in every idle gap (stopped by the guard) or after ever longer waits
+    (as an error), the model loaded for it each time, and nothing trained. It
+    is left alone now, and the longest size that fits is found."""
+    card = Card(measured, monkeypatch, full_at=600, how=how)
+    ends = []
+    while needs_growth(Config.load(store.root), store) and len(ends) < 8:
+        ends.append(card.run(store, monkeypatch))
+    saved = store.get("calibration")
+    assert ends == ["memory"] * (len(ends) - 1) + ["done"] and len(ends) == 4  # 900, 706, 609, then 560 fits
+    assert saved["progress"]["complete"] and saved["progress"]["completion_reason"] == "held"
+    assert store.get("child_error") is None
+    sample = Snapshot(24 * GB, 20 * GB, vram=tuple(card.machine.accelerators()))
+    chosen = choose_size(Config.load(store.root), saved, sample, {})
+    assert 560 <= chosen["max_sequence"] < 609  # though every peak measured would have let 900 in
+    assert not store.get("unfit_samples")  # it may fit another day
+
+    # Nothing else is tried while the card has no more free, however much
+    # system memory is; with clearly more free (a game has ended), it is.
+    held = min(h["sequence"] for h in saved["held"])
+    card.tried.clear()
+    store.sync_steps([step(index=2)])
+    assert needs_growth(config, store) and card.run(store, monkeypatch) == "done"
+    assert not [size for size in card.tried if size[0] >= held]
+    card.other, card.full_at = -2.0, 10**9
+    store.sync_steps([step(index=3)])
+    assert card.run(store, monkeypatch) == "done" and (900, 128) in card.tried
+
+
+def test_a_size_that_met_what_others_left_on_the_card_is_tried_once_more(config, store, measured, monkeypatch):
+    """What earlier sizes of a run leave on the card is not this size's: only
+    one that had the card to itself is left alone."""
+    card = Card(measured, monkeypatch, full_at=600, keeps=0.5)
+    monkeypatch.setattr(calibrate, "release_cached_device_memory", lambda: None)  # it does not come back
+    assert card.run(store, monkeypatch) == "memory"
+    [first] = store.get("calibration")["held"]
+    assert first["sequence"] == 900 and not first["alone"]
+    assert needs_growth(config, store)
+    assert card.run(store, monkeypatch) == "memory"
+    assert card.tried == [(900, 128)]  # first thing in the new process
+    [again] = store.get("calibration")["held"]
+    assert again["sequence"] == 900 and again["alone"]
+    assert card.run(store, monkeypatch) == "memory"
+    assert (900, 128) not in card.tried
+
+
+def test_a_size_held_by_the_card_is_tried_again_after_a_day(monkeypatch):
+    """A game may have filled the card while it was measured: what is free
+    later never shows that."""
+    from songe.platform import Accel
+    from songe.sleep import calibration_state
+
+    size = {"sequence": 900, "kind": "sequence", "needed_bytes": 3 * GB, "card_free_bytes": 11 * GB, "alone": True}
+
+    def left_alone(free, hours=1, **other):
+        sample = Snapshot(32 * GB, 20 * GB, vram=(Accel("cuda", "gpu", 12 * GB, int(free * GB)),))
+        at = calibration_state.time.time() - hours * 3600
+        return calibration_state.still_held(size | {"at": at} | other, sample, GB)
+
+    assert left_alone(11) and left_alone(5) and left_alone(12)
+    assert not left_alone(12.2)  # clearly more than when it did not fit
+    assert not left_alone(11, hours=25)
+    assert not left_alone(11, alone=False)
+    # One held for system memory is judged by that, as before.
+    del size["card_free_bytes"]
+    assert not left_alone(1) and left_alone(1, needed_bytes=20 * GB)
+
+
+def test_what_a_size_leaves_on_the_card_is_not_counted_for_the_next(config, store, measured, monkeypatch):
+    """Live (RTX 5070 Ti, qwen3:4b in 4-bit): the card's peak grew with each
+    size of a run, 6.5 to 9.5 GB over eight of them, and one of them measured
+    by a fresh process took 7.9."""
+    card = Card(measured, monkeypatch, keeps=1.5)
+    monkeypatch.setattr(calibrate, "release_cached_device_memory", lambda: setattr(card, "left", 0.0))
+    assert card.run(store, monkeypatch) == "done"
+    rows = [r for r in store.get("calibration")["rows"] if r.get("teacher_sequence")]
+    assert len(rows) > 5 and {r["device_peak_bytes"] for r in rows} == {int(1.5 * GB)}
+
+
+def test_a_card_too_full_for_the_smallest_size_is_still_an_error_that_says_so(config, store, measured, monkeypatch):
+    from songe.wording import DEVICE_FULL
+
+    card = Card(measured, monkeypatch)
+    store.set("calibration", {})
+    monkeypatch.setattr(card.backend, "train", lambda *a: card.full())
+    assert card.run(store, monkeypatch) == "error"
+    assert store.get("child_error") == DEVICE_FULL and not store.get("calibration").get("held")
+
+
 def test_a_held_smallest_size_waits_without_loading_the_model(
     config, store, measured, monkeypatch
 ):

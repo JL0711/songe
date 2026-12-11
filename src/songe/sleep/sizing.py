@@ -334,10 +334,19 @@ def choose_size(config, calibration, sample, pressure_data):
         maximum = tuple(
             min(limits[i], max(dimensions(r)[i] for r in rows)) for i in range(3)
         ) + (config.accumulation,)
+        from .calibration_state import still_held
+
+        # A size the graphics card had no room for has none with no more free
+        # today, whatever the smaller ones predict for it.
+        full = [
+            h
+            for h in (calibration or {}).get("held", [])
+            if h.get("card_free_bytes") and h.get("sequence") and still_held(h, sample, 0)
+        ]
         boundary = min(
             (
                 r["sequence"]
-                for r in (calibration or {}).get("capacity_limits", [])
+                for r in (calibration or {}).get("capacity_limits", []) + full
                 if dimensions(r)[1] <= config.response_tokens and dimensions(r)[2] == 1
             ),
             default=None,

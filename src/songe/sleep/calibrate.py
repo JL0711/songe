@@ -394,7 +394,12 @@ def count_teacher_try(saved):
 def record_capacity_stop(store, saved):
     """Only total capacity is permanent. A stop the probe caused while other
     apps held memory says what the size costs, not that it never fits: the
-    size is held until that much memory is free again."""
+    size is held until that much memory is free again.
+
+    One that filled the graphics card is held by what the card had free
+    (still_held). By system memory it was free again at once: with a
+    conversation too long for a 12 GB card the same size was tried in every
+    idle gap, the model loaded for it each time, and nothing ever trained."""
     from .calibration_state import policy_key
 
     if count_teacher_try(saved):
@@ -420,15 +425,26 @@ def record_capacity_stop(store, saved):
     observed = reason.get("observed") or {}
     own_bytes = observed.get("tree_rss_bytes") or 0
     total = stop.get("total", 0)
-    if not total or not own_bytes:
+    card = full_card(reason)
+    if not card and (not total or not own_bytes):
         return
     kind = size.get("kind", "sequence")
-    probe = {k: v for k, v in size.items() if k not in {"kind", "phase"}}
+    probe = {k: v for k, v in size.items() if k not in {"kind", "phase", "alone"}}
     # The probe accounts for the whole drop from the headroom it started with.
     drop = (reason.get("baseline") or {}).get("available", 0) - observed.get(
         "available", 0
     )
-    if own_bytes > absolute_capacity(config, total):
+    if card and size.get("phase") in CARD_PHASES:
+        hold(saved, probe | {
+            "kind": kind,
+            "needed_bytes": own_bytes,
+            "card_free_bytes": card,
+            "alone": bool(size.get("alone")),
+            "at": time.time(),
+        })
+    elif card:
+        return
+    elif own_bytes > absolute_capacity(config, total):
         key = "teacher_limits" if kind == "teacher" else "capacity_limits"
         failed = probe | {"host_peak_bytes": own_bytes, "device_peak_bytes": 0}
         failures = saved.setdefault(key, [])
@@ -441,17 +457,21 @@ def record_capacity_stop(store, saved):
         # whole drop is free again (live: a 4096 stop while paging recorded
         # nothing and was probed again); measuring then completes at the
         # largest size that fit. Something else taking most of it: a retry.
-        entry = probe | {"kind": kind, "needed_bytes": max(own_bytes, drop)}
-        saved.setdefault("held", []).append(entry)
-        from .calibration_state import held_key
-
-        retries = saved.setdefault("held_retries", {})
-        retries[held_key(entry)] = retries.get(held_key(entry), 0) + 1
+        hold(saved, probe | {"kind": kind, "needed_bytes": max(own_bytes, drop)})
     else:
         return
     saved.pop("in_progress", None)
     save_progress(config, store, saved, state["target_sequence"], state["pool"])
     mark_capacity_samples(config, store, saved)
+
+
+def hold(saved, entry):
+    """Leave a size memory stopped alone for now (still_held), and count it."""
+    from .calibration_state import held_key
+
+    saved.setdefault("held", []).append(entry)
+    retries = saved.setdefault("held_retries", {})
+    retries[held_key(entry)] = retries.get(held_key(entry), 0) + 1
 
 
 # What a stop while loading recorded holds this long at most: the model's
@@ -486,6 +506,42 @@ def record_load_stop(store, saved):
 
 # Phases whose memory grows with the probed length.
 SIZED_PHASES = {"teacher", "train"}
+# On the card a probe's check can be what takes the most: it holds a second
+# model beside the one that trained, and reads and answers at the probed
+# length too.
+CARD_PHASES = SIZED_PHASES | {"evaluate"}
+
+
+def full_card(reason):
+    """What the graphics cards had free before a run that one of them ended
+    by running full; None when it was no card. (The guard calls a card with
+    nothing left "critical_pressure".)"""
+    cards = (reason.get("observed") or {}).get("vram") or []
+    before = (reason.get("baseline") or {}).get("vram") or []
+    full = reason.get("rule") == "device_exhausted" or any(
+        card.get("memory_free", 1) <= 0 for card in cards
+    )
+    return sum(card.get("memory_free", 0) for card in before) or None if full else None
+
+
+def card_stop(saved, exc):
+    """The memory stop that an accelerator's out-of-memory error is while a
+    size is measured, or None. As an error it ended a pressed Deep Dream, and
+    an automatic one tried the same size again after ever longer waits; as a
+    stop, the size is held and the smaller ones stand. With nothing measured
+    there is no smaller one: that stays the error that says what to do."""
+    from ..memory import MemoryPressure, saved_sample, stopped_sample
+
+    size, before = saved.get("in_progress") or {}, saved.get("memory_baseline")
+    if not (
+        device_full(exc)
+        and saved.get("rows")
+        and size.get("phase") in CARD_PHASES
+        and (before or {}).get("vram")
+    ):
+        return None
+    before = saved_sample(before)
+    return MemoryPressure(stopped_sample(before, "device_exhausted", baseline=before))
 
 
 def _calibrate(config, root, lengths):
@@ -554,7 +610,7 @@ def _measure(config, root, lengths):
     from ..memory import TrainingPlatform, admit
     from ..platform import Rooted, current
     from ..schedule import probe
-    from .calibration_state import measure_pool, policy_key
+    from .calibration_state import measure_pool, policy_key, still_held
     from .fuse import candidate_kind, evaluation_model, export_candidate
     from .measurement import Meter
     from .prompts import paired_prompts
@@ -591,9 +647,7 @@ def _measure(config, root, lengths):
     margin = history.margin_for(baseline)
     # A held size is tried again once what it needs is free.
     saved["held"] = [
-        h
-        for h in saved.get("held", [])
-        if h["needed_bytes"] + margin > baseline.available
+        h for h in saved.get("held", []) if still_held(h, baseline, margin)
     ]
     previous_memory = saved.get("memory_baseline") or {}
     if previous_memory and (
@@ -716,6 +770,7 @@ def _measure(config, root, lengths):
             {"installation_id": store.get("installation_id")},
         )
         artifact = work / ("artifact.gguf" if kind.startswith("gguf-") else "artifact")
+        room = card_room(platform)
         while size := next(
             probe_sizes(
                 policy,
@@ -741,6 +796,13 @@ def _measure(config, root, lengths):
                 save_progress(policy, store, saved, target, pool)
 
             phase("setup")
+            # Each size is measured on its own. Blocks the last one freed stay
+            # with the allocator and the card counts them as used: live (RTX
+            # 5070 Ti, qwen3:4b), 511 tokens took 7.9 GB as the third size of
+            # a run and 509 tokens 9.5 GB as the eighth.
+            gc.collect()
+            release_cached_device_memory()
+            saved["in_progress"]["alone"] = alone(platform, room)
             admit(
                 platform,
                 0,
@@ -923,7 +985,7 @@ def _measure(config, root, lengths):
             raise waiting_for_held(saved, baseline, margin)
         raise ValueError("max_sequence cannot fit this tokenizer's prompts")
     measure_teachers(
-        policy, store, saved, backend, platform, baseline, target, pool, teacher_target
+        policy, store, saved, backend, platform, baseline, target, pool, teacher_target, room
     )
     mark_capacity_samples(policy, store, saved)
     for key in derive_keys():
@@ -933,29 +995,49 @@ def _measure(config, root, lengths):
     return rows
 
 
+def card_room(platform):
+    """What the graphics cards have free now."""
+    from ..memory import snapshot
+
+    return sum(card.memory_free for card in getattr(snapshot(platform), "vram", ()))
+
+
+def alone(platform, room):
+    """Whether the card has as much free for the next size as it had for the
+    first (`room`): what does not fit then did not meet what earlier sizes
+    left there (still_held)."""
+    return card_room(platform) >= room - 2e8
+
+
 def held(saved, kind):
     return [h for h in saved.get("held", []) if h.get("kind") == kind]
 
 
 def waiting_for_held(saved, baseline, margin):
-    need = min(h["needed_bytes"] for h in held(saved, "sequence"))
-    return waiting_for_memory(need, baseline, margin)
+    sizes = held(saved, "sequence")
+    if card := [h["card_free_bytes"] for h in sizes if h.get("card_free_bytes")]:
+        return waiting_for_memory(0, baseline, margin, min(card))
+    return waiting_for_memory(min(h["needed_bytes"] for h in sizes), baseline, margin)
 
 
-def waiting_for_memory(need, baseline, margin):
+def waiting_for_memory(need, baseline, margin, card=0):
     """A memory stop like the guard's, so the child exits with MEMORY_EXIT and
     the scheduler waits and tries again as after one. As an error it counted
     as failed measuring: retries up to a day apart however much memory was
     free by then, and a pressed Deep Dream that "did not finish"."""
     from ..memory import MemoryPressure, stopped_sample
 
-    prediction = {"peak_bytes": need, "device_peak_bytes": 0, "margin_bytes": margin}
+    prediction = {"peak_bytes": need, "device_peak_bytes": card, "margin_bytes": margin}
     wait = MemoryPressure(
         stopped_sample(
             baseline, "admission_prediction", baseline=baseline, prediction=prediction
         )
     )
-    wait.args = (f"measuring waits for {need / 1e9:.1f} GB of free memory",)
+    wait.args = (
+        f"measuring waits for more than {card / 1e9:.1f} GB free on the graphics card"
+        if card
+        else f"measuring waits for {need / 1e9:.1f} GB of free memory",
+    )
     return wait
 
 
@@ -985,7 +1067,7 @@ def next_teacher(saved, teacher_target):
 
 
 def measure_teachers(
-    policy, store, saved, backend, platform, baseline, target, pool, teacher_target
+    policy, store, saved, backend, platform, baseline, target, pool, teacher_target, room=0
 ):
     """Frozen gate forwards over long real conversations, measured on their
     own: samples whose teacher does not fit today's free memory wait."""
@@ -996,10 +1078,12 @@ def measure_teachers(
     )
     y = (tokens * (policy.response_tokens // len(tokens) + 1))[: policy.response_tokens]
     while length := next_teacher(saved, teacher_target):
+        release_cached_device_memory()
         saved["in_progress"] = {
             "teacher_sequence": length,
             "kind": "teacher",
             "phase": "teacher",
+            "alone": alone(platform, room),
         }
         save_progress(policy, store, saved, target, pool)
         prompt = (tokens * (length // len(tokens) + 1))[: max(1, length - len(y))]
@@ -1108,7 +1192,7 @@ def main():
         )
     except Exception as exc:
         from ..artifacts.storage import StorageWait
-        from ..memory import MemoryPressure
+        from ..memory import MemoryPressure, record_memory_stop
         from ..telemetry import failure_hint
         from ..wording import DEVICE_FULL
 
@@ -1120,6 +1204,9 @@ def main():
         if args.child and record_buffer_ceiling(scoped, str(exc).encode()):
             return
         saved = scoped.get("calibration") or {}
+        if args.child and (stop := card_stop(saved, exc)):
+            record_memory_stop(scoped, stop, calibration=True)
+            raise stop from exc
         if count_teacher_try(saved):
             scoped.set("calibration", saved)
         if isinstance(exc, MemoryPressure):

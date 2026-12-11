@@ -2987,6 +2987,7 @@ class ModelScheduler(Scheduler):
             return  # It is under way: unfinished nights resume on their own.
 
         from .sleep.calibration_state import can_train
+        from .wording import DEVICE_FULL
 
         # The edge of what fits only once a size training can use was
         # measured. Stopped after the first probe alone (15 tokens, one
@@ -2996,7 +2997,8 @@ class ModelScheduler(Scheduler):
         # So is a load that was not started, for what the last one took: no
         # probe found an edge, and the tries were used up in seconds.
         calibration = learner.get("calibration") or {}
-        rule = ((learner.get("last_memory_stop") or {}).get("stop_reason") or {}).get("rule")
+        reason = (learner.get("last_memory_stop") or {}).get("stop_reason") or {}
+        rule, predicted = reason.get("rule"), reason.get("prediction") or {}
         measured = (
             memory_stop
             and calibrating
@@ -3043,16 +3045,26 @@ class ModelScheduler(Scheduler):
             # Dream, shown waiting for memory, and tries again when memory
             # frees; after MEMORY_TRIES it stops with the note.
             waits = (learner.get("dream_memory_waits") or 0) + 1
+            # A full graphics card, or a wait for one (calibrate.waiting_for_held):
+            # it says so, and at the end what to do, as after an error below.
+            card = rule == "device_exhausted" or (
+                rule == "admission_prediction"
+                and not predicted.get("peak_bytes")
+                and predicted.get("device_peak_bytes")
+            )
             if waits >= MEMORY_TRIES:
                 learner.set("memory_wait", None)
                 learner.set("dream_memory_waits", None)
-                stop("Waiting for memory")
+                stop(DEVICE_FULL if card else "Waiting for memory")
                 return
             own = getattr(self, "store", None)
             sample = learner.get("last_memory_stop") or (own.get("last_memory_stop") if own else None) or {}
             before = learner.get("last_memory_baseline") or (own.get("last_memory_baseline") if own else None) or {}
+            cards = (reason.get("baseline") or {}).get("vram") or [] if card else []
             learner.set("dream_memory_waits", waits)
             learner.set("memory_wait", {"at": time.time(), "try": waits, "tries": MEMORY_TRIES,
+                                        "card": [sum(c[k] for c in cards) for k in ("memory_free", "memory_total")]
+                                        if cards else None,
                                         # Free before the try (the stop's own reading is
                                         # pushed down by the measuring itself).
                                         "available": before.get("available") or sample.get("available"),
@@ -3067,8 +3079,6 @@ class ModelScheduler(Scheduler):
             self.installation_store.set("requested_model", model)
         elif calibrating:
             if failed or memory_stop:
-                from .wording import DEVICE_FULL
-
                 # The card was full: say so and what to do (live #135: "did
                 # not finish" did not point at the user's own server).
                 full = learner.get("child_error") == DEVICE_FULL

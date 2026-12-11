@@ -1298,6 +1298,35 @@ def test_a_pressed_deep_dream_held_back_by_memory_waits_visibly_then_says_so(sto
     assert store.get("requested_sleep") is False
 
 
+def test_a_pressed_deep_dream_held_back_by_a_full_card_says_so(store):
+    """The waits named system memory, 18 GB of it free, and the note at the
+    end only said "Waiting for memory"; a full card needs the user (#135)."""
+    import time as _time
+    from types import SimpleNamespace
+
+    from songe.schedule import MEMORY_TRIES, ModelScheduler
+    from songe.status import deep_step, memory_hold
+    from songe.wording import DEVICE_FULL
+
+    learner = store.scoped("m")
+    fake = SimpleNamespace(installation_store=store, store=learner)
+    card = {"kind": "cuda", "name": "gpu", "memory_total": 12 * 2**30, "memory_free": 5.5 * 2**30}
+    full = {"rule": "device_exhausted", "baseline": {"vram": [card]}, "prediction": None}
+    waiting = {"rule": "admission_prediction", "baseline": {"vram": [card]},
+               "prediction": {"peak_bytes": 0, "device_peak_bytes": 5.5 * 2**30, "margin_bytes": 0}}
+    launch = {"model": "m", "requested": True, "nights": 0, "at": _time.time() - 1}
+    end = dict(calibrating=True, failed=False, interrupted=False, stopped_by=None, memory_stop=True)
+    for reason in [full] + [waiting] * (MEMORY_TRIES - 2):
+        learner.set("last_memory_stop", {"available": 18 * 2**30, "total": 32 * 2**30, "stop_reason": reason})
+        ModelScheduler.carry_on(fake, "m", launch, **end)
+        assert "waiting for memory on the graphics card · 5.5 GB free of 12 GB" in deep_step(learner)
+        assert learner.get("memory_wait")["available"] == 18 * 2**30  # what the retry is judged by
+    ModelScheduler.carry_on(fake, "m", launch, **end)
+    assert learner.get("dream_stopped")["detail"] == DEVICE_FULL
+    learner.set("memory_hold", {"at": 0, "try": 1, "rule": "device_exhausted", "retry_after": 0})
+    assert "the graphics card had no room left" in memory_hold(learner)
+
+
 def test_measuring_that_reaches_the_machine_s_edge_is_not_a_memory_strike(store):
     """Live (24 GB Mac, 12 GB free): 256 and 512 tokens fit, the 1024 probe hit
     the reserve; it was counted as "close some apps · try 1 of 3"."""

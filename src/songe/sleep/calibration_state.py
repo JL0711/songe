@@ -2,6 +2,8 @@
 
 import json
 import math
+import sys
+import time
 
 from ..steps import digest, revision_id
 from .sizing import dimensions
@@ -57,7 +59,9 @@ def policy_key(config):
         }
         # Bump when measurement itself changes (cache release, footprint
         # telemetry, teachers on their own ladder): older rows must be redone.
-        | {"context_policy": 1, "measurement": 3}
+        # 4: a size no longer counts what the ones before it left on the card
+        # (a Mac has none, and what it measured stands).
+        | {"context_policy": 1, "measurement": 3 if sys.platform == "darwin" else 4}
     )
 
 
@@ -189,9 +193,34 @@ def needs_growth(config, store):
     return _GROWTH[key] or memory_freed(store, config)
 
 
+# What a held size records beside the size itself.
+HELD_RECORDS = {"needed_bytes", "card_free_bytes", "alone", "at"}
+# How long a size the graphics card had no room for is left alone at most.
+# Another program may have filled the card meanwhile (a game started during
+# measuring), and only another try can tell.
+CARD_HELD_SECONDS = 86400
+
+
 def held_key(probe):
     return json.dumps(
-        {k: v for k, v in probe.items() if k != "needed_bytes"}, sort_keys=True
+        {k: v for k, v in probe.items() if k not in HELD_RECORDS}, sort_keys=True
+    )
+
+
+def still_held(held, sample, margin):
+    """Whether a size that memory stopped is still left alone, with what
+    `sample` shows free. One of system memory: until what its probe took is
+    free. One of the graphics card: until the card has clearly more free than
+    when the size did not fit; but one that met what earlier sizes had left
+    there (not alone) is tried once more, first thing in a new process."""
+    if not held.get("card_free_bytes"):
+        return held["needed_bytes"] + margin > sample.available
+    age = time.time() - held.get("at", 0)
+    free = sum(card.memory_free for card in getattr(sample, "vram", ()))
+    return (
+        bool(held.get("alone"))
+        and 0 <= age < CARD_HELD_SECONDS
+        and free <= 1.1 * held["card_free_bytes"]
     )
 
 
@@ -207,11 +236,17 @@ def memory_freed(store, config=None):
     # Where no size measured can train, nothing starts without this one: then
     # it is tried whenever what it took is free, as _measure tries it.
     waiting = config is not None and not can_train(config, saved)
+    held = [
+        h for h in saved.get("held", []) if waiting or tries.get(held_key(h), 0) < 3
+    ]
+    card = [h for h in held if h.get("card_free_bytes")]
+    if card and config is not None and card_freed(config, card):
+        return True
     needed = min(
         (
             int(h["needed_bytes"] * (1 if waiting else 1.25))
-            for h in saved.get("held", [])
-            if waiting or tries.get(held_key(h), 0) < 3
+            for h in held
+            if not h.get("card_free_bytes")
         ),
         default=None,
     )
@@ -232,6 +267,19 @@ def memory_freed(store, config=None):
             store.set("memory_pressure_history", history.data)
         return needed + history.margin_for(sample) <= sample.available
     except Exception:
+        return False
+
+
+def card_freed(config, held):
+    """Whether a size the graphics card had no room for is worth another try
+    (still_held)."""
+    try:
+        from ..memory import TrainingPlatform, snapshot
+        from ..platform import current
+
+        sample = snapshot(TrainingPlatform(current(), config))
+        return not all(still_held(h, sample, 0) for h in held)
+    except Exception:  # noqa: BLE001 - no reading: nothing says it would fit
         return False
 
 
