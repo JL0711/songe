@@ -1670,6 +1670,38 @@ def test_a_stop_while_loading_is_not_repeated_until_more_is_free_or_a_day_has_pa
     assert len(loading.loads) == 3 and "load_stopped_bytes" not in store.get("calibration")
 
 
+def test_a_load_stopped_after_the_settings_changed_is_not_repeated(loading, config, store):
+    """An update that changes the settings drops what was measured, and the
+    stop of the new load with it: the same 8 GB load 26 times in 6 hours."""
+    assert loading.attempt() and len(loading.loads) == 1
+    config.response_tokens *= 2
+    loading.free, loading.stop = 9.3, stopped_while_loading(8.2, 3.2, 9.3)
+    assert loading.attempt() == "stopped"
+    for _ in range(3):
+        with pytest.raises(RuntimeError, match="measuring waits for 8.2 GB of free memory"):
+            loading.attempt()
+    assert len(loading.loads) == 2
+    loading.free, loading.stop = 20, None
+    assert loading.attempt() and "load_stopped_bytes" not in store.get("calibration")
+
+
+@pytest.mark.parametrize("rule, held", [("admission_prediction", True), ("critical_pressure", False)])
+def test_a_model_that_trains_waits_its_turn_to_measure_more(config, store, rule, held):
+    """A try that only waited for memory was taken for this machine's edge, as
+    a stop of a longer size is, and the next one started at once: a child
+    every two minutes."""
+    from songe.models import registry
+
+    registry.migrate(config, store)
+    learner = store.scoped("base-test")
+    row = {"sequence": 900, "response_tokens": config.response_tokens, "token_chunk": 32, "accumulation": 4}
+    learner.set("calibration", {"rows": [row]})
+    learner.set("last_memory_stop", {"stop_reason": {"rule": rule}})
+    scheduler = schedule.ModelScheduler(config, store, SimpleNamespace(), SimpleNamespace())
+    scheduler.note_memory_hold("base-test", memory_stop=True, calibrating=True)
+    assert bool(learner.get("memory_hold")) is held
+
+
 @pytest.mark.parametrize("fits, longest", [(300, None), (520, None), (700, 672), (900, 847)])
 def test_a_length_counts_only_with_a_whole_answer_in_it(config, store, measured, fits, longest):
     """Answers of 512 tokens, on a machine where 1024 tokens do not fit: the

@@ -2876,24 +2876,26 @@ class ModelScheduler(Scheduler):
         times the stops in a row, shown in the status (status.memory_hold),
         then tries again (live #66: nothing said why it stopped). Measuring
         that reached this machine's edge is the measurement's answer, not a
-        crowded machine (as in carry_on). Any other end clears the hold."""
+        crowded machine (as in carry_on); one that only waited, before it
+        loaded anything, reached none. Any other end clears the hold."""
         from .sleep.calibration_state import can_train
 
         learner = self.installation_store.scoped(model)
+        rule = ((learner.get("last_memory_stop") or {}).get("stop_reason") or {}).get("rule")
         edge = (
             calibrating
             and memory_stop
+            and rule != "admission_prediction"
             and can_train(self.config_for(model), learner.get("calibration"))
         )
         if not memory_stop or edge:
             learner.set("memory_hold", None)
             return
         stops = (learner.get("memory_hold") or {}).get("try", 0) + 1
-        sample = learner.get("last_memory_stop") or {}
         now = time.time()
         learner.set("memory_hold", {
             "at": now, "try": stops,
-            "rule": (sample.get("stop_reason") or {}).get("rule"),
+            "rule": rule,
             # Free before the run (the stop's own reading includes the run).
             "available": (learner.get("last_memory_baseline") or {}).get("available"),
             "retry_after": now + min(MEMORY_BACKOFF * stops, EMPTY_RUN_WAIT_MAX),

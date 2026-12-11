@@ -401,7 +401,9 @@ def record_capacity_stop(store, saved):
         store.set("calibration", saved)
     size = saved.get("in_progress")
     state = saved.get("progress") or {}
-    if saved.get("loading") and not saved.get("rows"):
+    if saved.get("loading"):
+        # Also with rows: those of settings since changed (an update) are only
+        # dropped once the new load is through.
         record_load_stop(store, saved)
         return
     if not size or not state.get("target_sequence"):
@@ -572,10 +574,12 @@ def _measure(config, root, lengths):
         )
     saved = store.get("calibration") or {}
     previous_policy = (saved.get("progress") or {}).get("policy")
-    if saved.get("model", policy.model) != policy.model or (
-        previous_policy and previous_policy != policy_key(policy)
-    ):
+    if saved.get("model", policy.model) != policy.model:
         saved = {}
+    elif previous_policy and previous_policy != policy_key(policy):
+        # Measured under other settings (an update changed them). What a stop
+        # while loading said of this model holds as before.
+        saved = {k: saved[k] for k in ("load_stopped_bytes", "load_stopped_at") if k in saved}
     rows = [
         r
         for r in saved.get("rows", [])
