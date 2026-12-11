@@ -7,6 +7,7 @@ import pytest
 from songe import quick
 from songe.reading import store as reading
 from songe.reading.client import Stopped
+from songe.reading.prompts import TWO_WISHES
 
 
 @pytest.fixture(autouse=True)
@@ -987,6 +988,8 @@ class Folding:
             return {"same": self.same.get(prompt.split("A new note:\n", 1)[1].split("\n")[0], [])}
         assert name == "same_wish", name
         pair = (prompt.split("Note 1: ", 1)[1].split("\n")[0], prompt.split("Note 2: ", 1)[1].split("\n")[0])
+        if pair in TWO_WISHES:  # can it tell two wishes apart? (reading.tells_apart)
+            return {"note_1_asks": pair[0], "note_2_asks": pair[1], "kind": "different"}
         self.pairs.append(pair)
         return {"note_1_asks": pair[0], "note_2_asks": pair[1], "kind": "same" if pair in self.one_wish or pair[::-1] in self.one_wish - self.one_way else "different"}
 
@@ -1062,6 +1065,52 @@ def test_two_notes_are_one_wish_only_when_the_model_says_so_both_ways_round(conf
     assert asyncio.run(reading.fold_same(store, reader)) == 0
     assert reader.pairs == [(uv, comments), (comments, uv)]
     assert asyncio.run(reading.fold_same(store, Folding(same={comments: [1]}, one_wish={(uv, comments)}))) == 1
+
+
+class Agreeing(Folding):
+    """A model that calls every pair one wish, and says each note again in
+    English: qwen3:4b-instruct, 2026-12-10, with the sentences it wrote."""
+
+    ASKS = {
+        "以后所有 Dockerfile 在启动命令前一律加上 `USER appuser` 切非 root 用户。": "Always add USER appuser before CMD or ENTRYPOINT in Dockerfile.",
+        "以后所有回答第一行必须先给一句 `TL;DR: ` 开头的单行总结，再展开写正文。": "Always start responses with a TL;DR: summary line, then expand.",
+    }
+
+    async def ask(self, prompt, schema, name, **kw):
+        if name == "same_note":
+            return {"same": [n for n in range(1, 30) if f"\n{n}. " in prompt]}
+        pair = (prompt.split("Note 1: ", 1)[1].split("\n")[0], prompt.split("Note 2: ", 1)[1].split("\n")[0])
+        self.pairs.append(pair)
+        return {"note_1_asks": self.ASKS.get(pair[0], pair[0]), "note_2_asks": self.ASKS.get(pair[1], pair[1]), "kind": "same"}
+
+
+def test_a_model_that_calls_every_pair_one_wish_does_not_put_two_rules_in_one_place(config, store):
+    """Live (qwen3:4b-instruct, 60 conversations with a standing rule each):
+    asked both ways round, it said "same" of 21 of 25 pairs about two rules
+    (and of all eight pairs of TWO_WISHES, either way round). Eight places
+    stood for several rules, and the prompt, which has no room for every
+    wording of every place, said nothing of two rules it counted as noted."""
+    notes = [
+        ("q1", "Use single quotes for all Python strings."),
+        ("k1", "Use keyword-only parameters everywhere in function definitions."),
+        ("d1", "Add USER appuser before CMD or ENTRYPOINT in Dockerfile."),
+        ("t1", "以后所有回答第一行必须先给一句 `TL;DR: ` 开头的单行总结，再展开写正文。"),
+        ("r1", "Always include a Risks: section in code reviews."),
+        ("d2", "以后所有 Dockerfile 在启动命令前一律加上 `USER appuser` 切非 root 用户。"),
+        ("q2", "Use single quotes for all string literals in Python code."),
+        ("r2", "Close every code review with a Risks: section."),
+    ]
+    for revision, (sid, note) in enumerate(notes, 1):
+        noted(store, sid, sid, note, revision=revision)
+    reader = Agreeing()
+    assert asyncio.run(reading.fold_same(store, reader)) == 3
+    assert store.get(reading.SAME) == {"d2": "d1", "q2": "q1", "r2": "r1"}
+    assert TWO_WISHES[0] in reader.pairs  # asked what it can tell, and not believed
+    # One thing both are about (the README) is no wish they share.
+    for a, b, one in (("Write the README in English.", "Include an architecture diagram in the README.", False),
+                      ("Never use emojis in replies.", "Give temperatures in Celsius.", False),
+                      ("Use uv to install Python packages, not pip.", "Install Python packages with uv, never pip.", True)):
+        assert (quick.common(a, b) > reading.IN_COMMON) is one, (a, b, quick.common(a, b))
 
 
 def test_a_change_wanted_once_counts_in_each_conversation_however_it_was_worded(config, store):

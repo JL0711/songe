@@ -895,6 +895,20 @@ Is this one wish of the user, noted twice? First say each note again in your own
 - "different": they ask for two things (two tools, two foods, two things to leave out, two formats), or for opposite things.
 Answer with JSON only."""
 
+# Pairs that are two wishes, whoever reads them, put to a model once before its
+# "same" is believed about two notes with few words in common
+# (reading/store.tells_apart).
+TWO_WISHES = (
+    ("Use single quotes for all strings in Python.", "Start every answer with a one-line summary."),
+    ("Write the date as year, month, day.", "Always run the linter before you commit."),
+    ("Call me by my first name.", "Put every shell command in a code block of its own."),
+    ("Never use emojis.", "Give temperatures in Celsius."),
+    ("Use four spaces for indentation in JSON.", "End every code review with a list of risks."),
+    ("Explain it without technical terms.", "Put comparisons in a table."),
+    ("Give every Python function type hints.", "Read the settings from the config folder."),
+    ("Keep answers under five sentences.", "Reply in Spanish."),
+)
+
 # Added to the lesson question when the feedback is a tool's own output. What
 # the output named is the lesson, as with the user's words. Live (Qwen3.5-4B
 # and 9B, 30 coding tasks with failing commands): "pytest: command not found"

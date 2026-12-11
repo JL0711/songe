@@ -11,6 +11,7 @@ from songe.models import registry
 from songe.parts import request_of
 from songe.reading import store as reading
 from songe.reading.client import Reader, Stopped
+from songe.reading.prompts import TWO_WISHES
 
 REAL_CLIENT = httpx.AsyncClient
 SYSTEM = {"role": "system", "content": "You are an agent.\nWorking directory: /work/proj"}
@@ -2773,6 +2774,8 @@ class Repeating(Changing):
             return {"same": self.same.get(prompt.split("A new note:\n", 1)[1].split("\n")[0], [])}
         if name == "same_wish":
             pair = (prompt.split("Note 1: ", 1)[1].split("\n")[0], prompt.split("Note 2: ", 1)[1].split("\n")[0])
+            if pair in TWO_WISHES:  # can it tell two wishes apart? (reading.tells_apart)
+                return {"note_1_asks": pair[0], "note_2_asks": pair[1], "kind": "different"}
             self.pairs.append(pair)
             return {"note_1_asks": pair[0], "note_2_asks": pair[1], "kind": "same" if pair in self.one_wish or pair[::-1] in self.one_wish - self.one_way else "different"}
         return await super().ask(prompt, schema, name)

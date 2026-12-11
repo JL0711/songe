@@ -234,6 +234,16 @@ def related(a, b):
     return 2 * shared >= shorter if shared > 1 else shared == shorter == 1
 
 
+def common(a, b):
+    """How much two sentences say in the same words (0 to 1): of their telling
+    words (rules.content_words), names of code and Chinese words of two
+    characters, the share that both have."""
+    la, lb = str(a or "").lower(), str(b or "").lower()
+    wa, wb = (content_words(text) | code_names(text) for text in (la, lb))
+    shared = len(wa & wb) + min(shared_pairs(la, lb), shared_pairs(lb, la))
+    return 2 * shared / max(1, len(wa) + pairs_in(la) + len(wb) + pairs_in(lb))
+
+
 def said_in(word, text):
     """Whether text holds word (a name of code, in Latin letters) as a word
     of its own, not inside a longer one; Chinese around it is no part of it

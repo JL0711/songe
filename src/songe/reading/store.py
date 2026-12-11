@@ -404,16 +404,65 @@ SAME = "same_notes"
 
 
 async def one_wish(reader, a, b):
-    """Whether the model takes notes a and b for one wish, shown in this order.
-    Two notes that each name code of their own and none of the other's are
-    not asked about (quick.apart)."""
+    """The model's answer when it takes notes a and b for one wish, shown in
+    this order, else None. Two notes that each name code of their own and
+    none of the other's are not asked about (quick.apart)."""
     from .. import quick
     from . import prompts as P
 
     if quick.apart(a, b):
-        return False
+        return None
     sure = await reader.ask(P.SAME_WISH.format(a=a, b=b), P.SAME_WISH_SCHEMA, "same_wish")
-    return isinstance(sure, dict) and sure.get("kind") == "same"
+    return sure if isinstance(sure, dict) and sure.get("kind") == "same" else None
+
+
+# Two notes of one wish have more than this share of their words in common when
+# the model says each again as an instruction (quick.common); and how many pairs
+# of P.TWO_WISHES it may take for one wish and still be believed without.
+IN_COMMON, MISTAKEN = 0.4, 1
+
+
+async def noted_twice(reader, a, b):
+    """Whether notes a and b can share one place: the model takes them for
+    one wish both ways round, and either says them again in words they have
+    in common (in English, whatever language they are in), or can tell two
+    wishes apart at all.
+
+    Live (qwen3:4b-instruct, 60 conversations with a standing rule each,
+    2026-12-10): it said "same" of 34 of 37 pairs about one rule, and of 21
+    of 25 about two. Three of the ten places in the prompt stood for several
+    rules, and two rules counted as noted there were in none of the text:
+    "Use single quotes for all Python strings." held a rule about arrow
+    functions and one about keyword-only parameters. The sentences it wrote
+    for the two notes first told them apart: more than 40 % of the words in
+    common for 33 of the 34 pairs about one rule and for none about two. Of 60
+    other pairs, in Chinese, written for a test: 12 of the 15 in which one wish
+    is said twice with the same names, none of the 19 it mistook for one. "Use
+    metric units." and "Use Celsius, not Fahrenheit." have no word in common,
+    and a better model is right there."""
+    from .. import quick
+
+    for x, y in ((a, b), (b, a)):
+        answer = await one_wish(reader, x, y)
+        if answer is None:
+            return False
+        again = quick.common(answer.get("note_1_asks"), answer.get("note_2_asks"))
+        if again <= IN_COMMON and not await tells_apart(reader):
+            return False
+    return True
+
+
+async def tells_apart(reader):
+    """Whether the model says "different" of pairs that are two wishes
+    (P.TWO_WISHES); answered from the cache after the first time."""
+    from . import prompts as P
+
+    mistaken = 0
+    for a, b in P.TWO_WISHES:
+        mistaken += await one_wish(reader, a, b) is not None
+        if mistaken > MISTAKEN:
+            return False
+    return True
 
 
 async def fold_same(store, reader):
@@ -468,8 +517,7 @@ async def fold_same(store, reader):
                 # uv without comments", and a place held three habits. Over
                 # 40 replays of four readings: 9 notes joined a place of
                 # another habit asked one way, 4 asked both ways.
-                earlier = shown[n - 1]["text"]
-                if await one_wish(reader, earlier, text) and await one_wish(reader, text, earlier):
+                if await noted_twice(reader, shown[n - 1]["text"], text):
                     home = shown[n - 1]
                     break
             if home is None:
