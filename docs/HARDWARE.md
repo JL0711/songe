@@ -15,7 +15,9 @@ What `main` does (`src/songe/backends/torch.py`, `memory.py`,
 - **4-bit base** (bitsandbytes nf4) when they do not. This works on CUDA
   only. When the base is 4-bit, activations are saved to host RAM and the
   optimizer is a paged 8-bit AdamW (`offload_activations` and `optimizer`
-  both default to `auto`).
+  both default to `auto`). On Windows and WSL 2 the states of the 8-bit
+  AdamW stay on the card: CUDA does not share paged memory between the card
+  and the processor there.
 - **Stored-quantized checkpoints** (FP8, NVFP4) load as they are, with no
   4-bit on top. FP8 needs the `kernels` package and NVFP4 builds need
   `compressed-tensors`; Songe checks for them before a Dream (#277).

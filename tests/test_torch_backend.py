@@ -680,6 +680,137 @@ def test_train_resume_preserves_optimizer_units(
         )
 
 
+@pytest.mark.parametrize("shared", [True, False])
+def test_the_optimizer_pages_only_where_card_and_processor_share_the_memory(
+    backend, monkeypatch, shared
+):
+    """Windows and WSL 2 keep two copies of managed memory, one for the card
+    and one for the processor, and nothing fails: there the states stay on
+    the card."""
+    import sys
+    from types import ModuleType
+
+    from songe.backends import torch as module
+
+    bitsandbytes = ModuleType("bitsandbytes")
+    bitsandbytes.optim = SimpleNamespace(
+        PagedAdamW8bit=lambda parameters, **kw: ("paged", kw),
+        AdamW8bit=lambda parameters, **kw: ("on the card", kw),
+    )
+    monkeypatch.setitem(sys.modules, "bitsandbytes", bitsandbytes)
+    asked = []
+    monkeypatch.setattr(
+        module, "shares_paged_memory", lambda device: asked.append(device) or shared
+    )
+    backend.options.optimizer = "paged_adamw_8bit"
+    kind, given = backend.optimizer(1e-3)
+    assert kind == ("paged" if shared else "on the card")
+    assert given == {"lr": 1e-3, "weight_decay": backend.options.weight_decay}
+    assert asked == [backend.device]
+
+
+@pytest.mark.parametrize("value", [0, 1])
+def test_the_driver_says_whether_paged_memory_is_shared(monkeypatch, value):
+    import ctypes
+
+    from songe.backends.torch import shares_paged_memory
+
+    asked = []
+
+    class Driver:
+        def cuInit(self, flags):
+            return 0
+
+        def cuDeviceGet(self, card, ordinal):
+            card._obj.value = 40 + ordinal
+            return 0
+
+        def cuDeviceGetAttribute(self, out, attribute, card):
+            asked.append((attribute, card.value))
+            out._obj.value = value
+            return 0
+
+    monkeypatch.setattr(ctypes, "CDLL", lambda name: Driver())
+    assert shares_paged_memory(torch.device("cuda", 1)) is bool(value)
+    assert shares_paged_memory(torch.device("cuda")) is bool(value)
+    assert asked == [(89, 41), (89, 40)]  # 89: concurrent managed access
+
+
+def test_without_a_cuda_driver_paged_memory_is_shared_except_on_windows(monkeypatch):
+    import ctypes
+    import os
+
+    from songe.backends import torch as module
+
+    def missing(name):
+        raise OSError(name)
+
+    monkeypatch.setattr(ctypes, "CDLL", missing)
+    expected = os.name != "nt"
+    assert module.shares_paged_memory(torch.device("cuda", 0)) is expected
+
+
+def test_a_checkpoint_saved_from_paged_memory_that_is_not_shared_starts_over(
+    backend, step, tmp_path, writable_file_fsync
+):
+    """Its states are those of an earlier step and the weights were trained
+    from such states (on Windows: one night at learning rate 6e-5 had weights
+    of 900). The same plan is trained again from its first step."""
+    from songe.backends import Interrupted
+
+    backend.config.learning_rate = 0.01
+    work = tmp_path / "work"
+    work.mkdir()
+    pool = [step | {"id": "experience"}, step | {"id": "second"}]
+
+    def interrupted(iteration, budget, live=None):
+        if iteration == 1:
+            raise Interrupted("activity")
+
+    with pytest.raises(Interrupted):
+        backend.train(pool, [], work, interrupted)
+    import json
+
+    from safetensors.torch import load_file, save_file
+
+    saved = json.loads((work / "checkpoint.json").read_text(encoding="utf-8"))
+    directory = work / saved["directory"]
+    states = torch.load(directory / "optimizer.pt", weights_only=True)
+    for values in states["optimizer"]["state"].values():
+        values["exp_avg"].is_paged = True
+    torch.save(states, directory / "optimizer.pt")
+    weights = load_file(directory / "adapter_model.safetensors")
+    save_file(
+        {name: torch.full_like(w, 900.0) for name, w in weights.items()},
+        directory / "adapter_model.safetensors",
+    )
+    plan = (work / "training-plan.json").read_text(encoding="utf-8")
+
+    clone = TorchBackend(backend.config)
+    made = clone.optimizer
+
+    def on_the_card(schedule):
+        optimizer = made(schedule)
+        optimizer.is_paged = False  # as bitsandbytes' AdamW8bit says
+        return optimizer
+
+    clone.optimizer = on_the_card
+    units = []
+    result = clone.train(pool, [], work, lambda i, *_: units.append(i))
+    assert units == [1, 2] and clone._updates == 2
+    assert result["iterations"] == 2 and result["steps_learned"] == 2
+    assert (work / "training-plan.json").read_text(encoding="utf-8") == plan
+    assert not directory.exists()
+    uninterrupted = tmp_path / "uninterrupted"
+    uninterrupted.mkdir()
+    control = TorchBackend(backend.config)
+    control.train(pool, [], uninterrupted, lambda *args: None)
+    for name, value in clone.adapter_weights().items():
+        torch.testing.assert_close(
+            value, control.adapter_weights()[name], atol=0, rtol=0
+        )
+
+
 def test_full_sleep_worker_on_cpu_with_random_hf_model(tmp_path, monkeypatch):
     from songe.log import Store
     from songe.sleep import worker

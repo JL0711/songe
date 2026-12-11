@@ -43,6 +43,7 @@ class TorchOptions:
     max_grad_norm: float = 1.0  # Same clipping norm as sleep.distill.train.
     # "auto": paged 8-bit AdamW (bitsandbytes) when the base is loaded in 4-bit,
     # where AdamW's two fp32 states per adapter weight are gigabytes; else AdamW.
+    # Not paged on Windows and WSL 2 (shares_paged_memory).
     optimizer: str = "auto"
     # Big-model memory savers; "auto" turns each on when the base is loaded in
     # 4-bit (it would not fit in bf16), where every gigabyte counts.
@@ -163,6 +164,38 @@ def free_memory(torch, device):
     return psutil.virtual_memory().available
 
 
+def shares_paged_memory(device):
+    """Whether the card and the processor see one copy of CUDA's managed memory.
+
+    bitsandbytes takes its paged memory with cudaMemAttachHost, which CUDA
+    allows only on a card with concurrent managed access. Windows and WSL 2
+    give that to no card. Nothing fails there: once the processor has touched
+    the memory, each side goes on with a copy of its own. A run's second
+    checkpoint then holds the states of its first one, and a state put back
+    after a pause never reaches the card, which steps from what its copy held
+    (an RTX 5070 Ti on Windows: weights of 900 where the learning rates allow
+    0.001, after three resumes)."""
+    import ctypes
+
+    concurrent_managed_access = 89  # CU_DEVICE_ATTRIBUTE_CONCURRENT_MANAGED_ACCESS
+    for name in ("libcuda.so.1", "libcuda.so", "nvcuda.dll"):
+        try:
+            driver = ctypes.CDLL(name)
+        except OSError:
+            continue
+        card, value = ctypes.c_int(), ctypes.c_int()
+        if (
+            driver.cuInit(0) == 0
+            and driver.cuDeviceGet(ctypes.byref(card), device.index or 0) == 0
+            and driver.cuDeviceGetAttribute(
+                ctypes.byref(value), concurrent_managed_access, card
+            )
+            == 0
+        ):
+            return bool(value.value)
+    return os.name != "nt"  # no CUDA driver to ask (ROCm)
+
+
 def repage(optimizer):
     """After a bitsandbytes paged optimizer loads a checkpoint.
 
@@ -186,6 +219,18 @@ def repage(optimizer):
                 paged = value
                 paged.is_paged = False
             values[key] = paged
+
+
+def unshared_states(optimizer):
+    """Whether a loaded checkpoint's states were saved from paged memory that
+    this machine does not share, by a version that still used it there. They
+    may be older than the step they were saved at, and the weights beside them
+    may have been trained from such states: neither can be gone on from."""
+    return not getattr(optimizer, "is_paged", True) and any(
+        getattr(value, "is_paged", False)
+        for values in optimizer.state.values()
+        for value in values.values()
+    )
 
 
 def needs_4bit(parameter_count, available_bytes, memory_fraction, model_config=None):
@@ -1144,10 +1189,15 @@ class TorchBackend:
         if choice == "paged_adamw_8bit":
             # Two 8-bit states per adapter weight instead of two fp32 ones, in
             # paged memory that spills to host RAM under a spike rather than
-            # failing the step.
+            # failing the step. Where the card and the processor do not share
+            # that memory, the same optimizer with its states on the card.
             import bitsandbytes as bnb
 
-            self._optimizer = bnb.optim.PagedAdamW8bit(
+            shared = all(
+                shares_paged_memory(d) for d in getattr(self, "devices", [self.device])
+            )
+            kind = bnb.optim.PagedAdamW8bit if shared else bnb.optim.AdamW8bit
+            self._optimizer = kind(
                 parameters, lr=lr, weight_decay=self.options.weight_decay
             )
         elif choice == "adamw":

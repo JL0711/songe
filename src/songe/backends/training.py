@@ -126,8 +126,9 @@ def train(backend, pool, anchors, work, progress):
 
     if meta:
         generation = work / meta["directory"]
-        backend.restore(generation)
         if is_torch:
+            from .torch import repage, unshared_states
+
             state = backend.torch.load(
                 generation / "optimizer.pt",
                 # Split layers: each state moves to its parameter's GPU
@@ -136,13 +137,19 @@ def train(backend, pool, anchors, work, progress):
                 weights_only=True,
             )
             optimizer.load_state_dict(state["optimizer"])
-            from .torch import repage
-
-            repage(optimizer)
-            backend._updates = state["updates"]
+            if unshared_states(optimizer):
+                # The same plan again, from its first step.
+                meta, iteration, cursor = None, 0, 0
+                optimizer = backend.optimizer(schedule)
+            else:
+                repage(optimizer)
+                backend._updates = state["updates"]
+            del state
         else:
             state = backend.mx.load(str(generation / "optimizer.safetensors"))
             optimizer.state = tree_unflatten(list(state.items()))
+    if meta:
+        backend.restore(generation)
         iteration, losses = meta["iteration"], meta["losses"]
         learned = set(meta.get("learned", []))
     started = time.monotonic()
@@ -203,7 +210,7 @@ def train(backend, pool, anchors, work, progress):
             at=time.monotonic(), cost=time.monotonic() - began, iteration=iteration
         )
 
-    if not checkpoint.exists():
+    if not meta:
         save_checkpoint()
     # Measured in this run, for the time left: steps differ in length from
     # the calibration's (long scenes cost more).
