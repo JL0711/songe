@@ -365,16 +365,19 @@ def switched(messages, before, after, about):
     )
 
 
-async def changes(row, signal, reader, *, agent=False):
+async def changes(row, signal, reader, *, agent=False, frame=None):
     """(kept, why, the answer with the note): does the scene's note change
     what the served model answers, towards the lesson? agent: asked at the
-    scene's last right step, with its tools."""
+    scene's last right step, with its tools (frame: the scene's, to go on in
+    it)."""
     from ..quick import verdict_of
     from ..sleep.judged import shown
     from .frame import at_step
     from .prompts import CHANGES
 
     walked = (row.get("walk") or {}).get("actions") if agent else None
+    said = f"{signal.get('lesson') or ''}\n{signal.get('text') or ''}"
+    intended = (row["scene"].get("right_steps") or [{}])[-1] if agent else None
     if walked:
         # The teacher's answer at the step is the walk's last action, and the
         # student is asked the same way at the same point (asked again
@@ -386,6 +389,8 @@ async def changes(row, signal, reader, *, agent=False):
         plain = await reader.reply(context, max_tokens=WALK_TOKENS, think=False, tools=row.get("tools"))
         taught = {"content": walked[-1]["content"], "tool_calls": walked[-1]["tool_calls"],
                   "finished": True, "reasoned": False}
+        if frame:
+            context, plain, taught = await at_its_own_step(row, reader, context, plain, taught, intended, said, frame)
     else:
         context = at_step(row) if agent else None
         plain, taught = await two_answers(row, reader, context, row.get("tools") if agent else None)
@@ -393,13 +398,12 @@ async def changes(row, signal, reader, *, agent=False):
     why = {"plain": shown(before, 300), "taught": shown(after, 300)}
     if shown(after) == "(nothing)" or whole(before) == whole(after):
         return False, why | {"changes": "same"}, taught
-    said = f"{signal.get('lesson') or ''}\n{signal.get('text') or ''}"
     if not agent and switched(row["messages"], before["text"], after["text"], said):
         # The answer a plain chat's scene trains along, in another language
         # than the user's: it would teach answering them in that one.
         return False, why | {"changes": "another language"}, taught
     if agent:
-        from .walk import is_the_step, where_due
+        from .walk import is_the_step, way_of, where_due
 
         # Only what each does at the step the lesson is about is compared: an
         # answer that is still looking around says nothing about how it does
@@ -411,9 +415,17 @@ async def changes(row, signal, reader, *, agent=False):
         # 2026-12-09: the teacher ran ./scripts/dbctl history, the student said
         # alembic was missing and stopped, and the only tool scene of 24 that
         # was walked to its step was dropped here).
-        intended = (row["scene"].get("right_steps") or [{}])[-1]
-        if not (is_the_step(taught, intended) and where_due(plain, intended, said)):
+        if not (is_the_step(taught, intended, said) and where_due(plain, intended, said)):
             return False, why | {"changes": "not both at the step"}, taught
+        # A lesson that names its program, path or prefix needs no judge where
+        # only the answer with the note uses it: `ruff check src` against
+        # `flake8 src`, or against a reply that the code is fine. Live
+        # (qwen3:4b-instruct, 2026-12-10) the judge was asked about 23 such
+        # scenes and kept 13: in 5 it preferred the answer without the step in
+        # both orders, in 5 its two orders did not agree.
+        mine = way_of(taught, said)
+        if mine & way_of(intended, said) and not mine & way_of(plain, said):
+            return True, why | {"changes": "what the lesson names"}, taught
     # The user's own words when there are any: the lesson is a model's
     # reading of them, and a 4B reader's can miss the point ("Just the code."
     # became "ensure all explanatory text is complete").
@@ -448,9 +460,37 @@ async def changes(row, signal, reader, *, agent=False):
     return "after" in picks and "before" not in picks, why, taught
 
 
-async def check(row, signal, items, reader, lessons, *, plain=False):
+async def at_its_own_step(row, reader, context, plain, taught, intended, said, frame):
+    """(context, plain, taught) where the two are compared: where the teacher
+    took the step, or, when the model without the note only looked around
+    there, where it comes to the step itself (walk.on_its_own) if the teacher
+    takes the step there too. The scene is then trained from that point."""
+    from ..sleep.prompts import practice_messages
+    from .frame import later_steps
+    from .walk import act, is_the_step, on_its_own, where_due
+
+    if where_due(plain, intended, said):
+        return context, plain, taught
+    found = await on_its_own(reader, row, acted_on(plain), intended, said, frame)
+    if not found:
+        return context, plain, taught
+    there, own, steps = found
+    noted = await act(reader, practice_messages(there, row["teacher_note"], tools=True), row.get("tools"))
+    if not is_the_step(noted, intended, said):
+        return context, plain, taught
+    row["walk"]["own_steps"] = steps
+    row.update(later=later_steps(row) + steps, step_context=there)
+    return there, own, noted | {"finished": True, "reasoned": False}
+
+
+def acted_on(answer):
+    return {"content": answer.get("content") or "", "tool_calls": answer.get("tool_calls") or []}
+
+
+async def check(row, signal, items, reader, lessons, *, plain=False, frame=None):
     """The check results of one scene, its drop code (None when kept) and why.
-    plain: a plain chat's scene (see the module docstring)."""
+    plain: a plain chat's scene (see the module docstring). frame: an agent's
+    scene's (frame_from_request)."""
     scene, c = row["scene"], {}
     c["built"] = "error" not in scene and not row.get("problems")
     messages = row.get("messages") or []
@@ -470,7 +510,7 @@ async def check(row, signal, items, reader, lessons, *, plain=False):
     if agent and row.get("walk"):
         why["walk"] = row["walk"]["end"]
     if (plain or agent) and all(c[k] for k in ORDER[:4]) and c["reached"] is not False:
-        c["changes"], found, taught = await changes(row, signal, reader, agent=agent)
+        c["changes"], found, taught = await changes(row, signal, reader, agent=agent, frame=frame)
         why.update(found)
         # What a Deep Dream can train this scene along: the answer with the
         # note, unless the server reasons first (the scene's own prompt does

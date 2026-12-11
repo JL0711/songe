@@ -22,9 +22,10 @@ from ..reading.client import Stopped
 from ..reading.views import shorten_paths
 from ..redact import redact_secrets_value
 from . import prompts as P
-from .checks import check
+from .checks import check, parse_error
 from .frame import build_path, build_scene, frame_from_request, walked
-from .walk import to_lesson_step, walk
+from .mend import mended
+from .walk import before_lesson_step, off_its_lesson, to_lesson_step, walk
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +36,7 @@ RETRY_WAITS = (10, 30)
 FAILED_IN_A_ROW = 3
 TOOLS_SHOWN = 24  # tools a scene writer is shown, at most
 AT_ONCE = 8  # scenes of one plain-chat lesson answered at the same time
+WRITINGS = 3  # times an agent's scene that cannot be used is asked for, at most
 
 
 class PracticeFailed(RuntimeError):
@@ -212,6 +214,45 @@ def project_name(scene):
     return name[:40] or "project"
 
 
+def unusable(scene, frame, lesson):
+    """What is wrong with the form of an agent's scene, in words for its
+    writer; None when it can be walked: it builds, its files parse, and it
+    ends in the step its lesson is about."""
+    _, problems, ws = build_scene(scene, frame)
+    if problems:
+        return problems[0]
+    files = {f["path"]: f["content"] for f in scene.get("files") or [] if isinstance(f, dict) and f.get("path")}
+    for path, text in (files | ws.files).items():
+        if wrong := parse_error(path, text or ""):
+            return f"{wrong} (a .json file holds JSON and nothing else)" if path.endswith(".json") else wrong
+    return off_its_lesson(scene, lesson)
+
+
+async def write_scene(reader, prompt, schema, frame, lesson):
+    """(the scene an agent's lesson is practised in, how many right steps were
+    cut). The form a small model gets wrong is put right (practice/mend), its
+    right steps end at the step the lesson is about and its lead-up before it
+    (practice/walk). A scene that still cannot be used is written again, the
+    writer told what was wrong, WRITINGS times at most: it was dropped by the
+    first checks, and nothing took its place (live, qwen3:4b-instruct,
+    2026-12-10: 47 of 128 scenes)."""
+    found = []  # all of it: the same question again would be answered from the cache
+    for _ in range(WRITINGS):
+        again = P.AGAIN.format(wrong="\n".join(f"- {wrong}" for wrong in found)) if found else ""
+        scene = await reader.ask(prompt + again, schema, "dream", temperature=0.8, max_tokens=4000)
+        if "error" in scene:
+            return scene, 0
+        scene, cut = to_lesson_step(mended(scene, frame["tools"]), lesson)
+        if not frame["tools"] or not scene.get("right_steps"):
+            return scene, cut
+        scene, _ = before_lesson_step(scene, lesson)
+        wrong = unusable(scene, frame, lesson)
+        if not wrong:
+            break
+        found.append(wrong)
+    return scene, cut
+
+
 async def write_one(store, reader, signal, variant, request, items, lessons, workdir):
     # Stable across runs (str hash() is salted per process).
     topic = P.TOPICS[(int(signal["id"][:8], 16) + variant) % len(P.TOPICS)]
@@ -226,11 +267,10 @@ async def write_one(store, reader, signal, variant, request, items, lessons, wor
         tools=P.tools_section(request.get("tools"), tools),
         examples=json.dumps(P.TEMPLATE),
     )
-    scene = await reader.ask(prompt, P.scene_schema(request.get("tools"), tools), "dream", temperature=0.8, max_tokens=4000)
-    # Its right steps end at the step the lesson is about, not at what the
-    # writer added after it (a commit, an empty step: practice/walk).
     said = f"{signal.get('lesson') or ''}\n{signal.get('text') or ''}"  # the user's own words name it too
-    scene, cut = (scene, 0) if "error" in scene else to_lesson_step(scene, said)
+    scene, cut = await write_scene(
+        reader, prompt, P.scene_schema(request.get("tools"), tools), frame_from_request(request, "project"), said
+    )
     row = {
         "id": f"{signal['id']}#v{variant}",
         "signal_id": signal["id"],
@@ -251,7 +291,7 @@ async def write_one(store, reader, signal, variant, request, items, lessons, wor
             # its steps on the way are context for that step (practice/walk).
             messages, problems, ws = build_scene(scene, frame)
             later, actions, end = (
-                await walk(reader, scene, P.teacher_note(signal), frame, messages, ws)
+                await walk(reader, scene, P.teacher_note(signal), frame, messages, ws, said)
                 if not problems else ([], [], "not built")
             )
             row.update(messages=messages, tools=frame["tools"], problems=problems, final_files=ws.files,
@@ -260,7 +300,8 @@ async def write_one(store, reader, signal, variant, request, items, lessons, wor
             messages, problems, files, later = build_path(scene, frame)
             row.update(messages=messages, tools=frame["tools"], problems=problems, final_files=files,
                        **walked(later))
-    row["checks"], row["drop"], row["why"] = await check(row, signal, items, reader, lessons)
+    frame = None if "error" in scene else frame
+    row["checks"], row["drop"], row["why"] = await check(row, signal, items, reader, lessons, frame=frame)
     return row
 
 

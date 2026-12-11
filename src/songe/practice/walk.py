@@ -14,8 +14,8 @@ in 1 of 10 commit scenes; when it did reach the step, it followed the rule
   of call, e.g. a commit, a write of that file, or a reply when that step
   is a reply): the walk ends there;
 - another call: it is done in the scene, a file tool's result computed from
-  the files, a shell command's written by the model as that project would
-  print it (nothing is run), and the walk goes on;
+  the files, a shell command's or any other tool's written by the model as
+  it would come back (nothing is run), and the walk goes on;
 - a reply before the step, or WALK_STEPS calls without reaching it: the
   scene is dropped (check "reached").
 
@@ -31,9 +31,18 @@ import json
 import re
 import shlex
 
-from .frame import COMPUTED, READS, SHELLS, WRITES, add_step, tool_names
+from .frame import (
+    ALIASES,
+    Workspace,
+    add_step,
+    file_kind,
+    file_tool,
+    is_shell,
+    tool_names,
+)
 
 WALK_STEPS = 6  # calls before the step, at most
+OWN_STEPS = 3  # calls the agent without the note makes before its own step, at most
 WALK_TOKENS = 2048  # one action, room for a whole file written
 
 SIMULATE = """A coding agent is working in a project. Its session so far:
@@ -47,6 +56,18 @@ The agent now runs this shell command:
 {command}
 
 Write exactly what the command prints (stdout and stderr together), as this project would print it. Keep it consistent with the files and the session. If it prints nothing, return an empty output.
+Reply as JSON: {{"output": "..."}}"""
+
+# The same for any other tool of the agent (its mail, its calendar, a web
+# search), whose result was left empty: the teacher made the call again.
+SIMULATE_TOOL = """An agent is working for a user. Its session so far:
+
+{session}
+{files}
+The agent now calls its tool {name}{about} with these arguments:
+{arguments}
+
+Write exactly what this tool returns to the agent. Keep it consistent with the session{and_files}. If it returns nothing, return an empty output.
 Reply as JSON: {{"output": "..."}}"""
 
 SIMULATE_SCHEMA = {"type": "object", "properties": {"output": {"type": "string"}}, "required": ["output"]}
@@ -83,14 +104,8 @@ def lead(command):
     return " ".join(words[:2]) if words[0] in FAMILIES and len(words) > 1 else words[0]
 
 
-def is_shell(name):
-    """A shell tool in any agent's own name and case (bash, Bash, run_shell)."""
-    name = str(name or "").lower()
-    return name in SHELLS or bool(re.search(r"bash|shell|terminal", name))
-
-
 def is_write(name):
-    return str(name or "").lower() in (*WRITES, "edit")
+    return file_kind(name) in ("write", "edit")
 
 
 def due(intended):
@@ -113,10 +128,55 @@ def due(intended):
     return f"a call to the {tool} tool"
 
 
-def is_the_step(answer, intended):
+# A command that reads a file, one that looks for a text, and the file that a
+# command writes.
+READING = re.compile(r"\s*(?:cd \S+ && )?(?:cat|head|tail|less|more|bat)\s+(?:-\S+\s+(?:\d+\s+)?)*([^\s|;&<>]+)\s*(?:$|[|;&])")
+LOOKING_FOR = re.compile(r"\s*(?:cd \S+ && )?(?:git grep|e?grep|rg|ag|ack)\s+(?:-\S+\s+)*(\"[^\"]*\"|'[^']*'|[^\s|;&<>]+)")
+WRITING = re.compile(
+    r"(?<![\d&>])>{1,2}\s*['\"]?([\w./@~-]+)|\btee\s+(?:-a\s+)?['\"]?([\w./@~-]+)|\bsed\s+-i\b[^|;&]*\s['\"]?([\w./@~-]+)['\"]?\s*$"
+    r"|\bopen\(\s*['\"]([^'\"]+)['\"]\s*,\s*['\"][wa]"
+)
+
+
+def deed(tool, args):
+    """(what a call does, with what), the same for every tool that does it:
+    ("read", "configs/app.toml") for read_file and for `cat configs/app.toml`,
+    ("write", "notes.md") for a write, an edit and `echo ... > notes.md`,
+    ("search", "FF_") for search_code and for `grep -rn FF_ src`; ("run", "")
+    for any other command and ("call", its name) for any other tool."""
+    name = str(tool or "").strip()
+    if is_shell(name):
+        command = first(args, *ALIASES["command"], "code")
+        if found := WRITING.search(command):
+            if (path := next(p for p in found.groups() if p)) != "/dev/null":
+                return "write", path
+        if found := READING.match(command):
+            return "read", found[1].strip("'\"")
+        if found := LOOKING_FOR.match(command):
+            return "search", found[1].strip("'\"")
+        return "run", ""
+    kind = file_kind(name)
+    if kind in ("write", "edit", "read"):
+        return "read" if kind == "read" else "write", first(args, *ALIASES["path"])
+    if kind == "grep":
+        return "search", first(args, *ALIASES["pattern"])
+    return "call", name.lower()
+
+
+def _base(path):
+    return str(path or "").rstrip("/").rsplit("/", 1)[-1]
+
+
+def is_the_step(answer, intended, lesson=""):
     """Whether an answer is the scene's last right step: the same kind of
-    call (a shell command of the same family, a write of the same file, the
-    same tool), or a reply when that step is a reply."""
+    call, or a reply when that step is a reply. A shell command of the same
+    family; a write of the same file, a look at the same one or a search, by
+    whatever tool (deed: an agent with no tool to write files does it in its
+    shell, and the scene's `cat configs/app.toml` is its read_file).
+
+    lesson: a look at another file, or a search for another text, is the step
+    where it uses what the lesson names as the step does (configs/b.toml for
+    configs/a.toml); without it any look or search is."""
     tool = str(intended.get("tool") or "").strip()
     calls = answer.get("tool_calls") or []
     if tool.lower() in ("", "none", "null"):
@@ -126,18 +186,24 @@ def is_the_step(answer, intended):
     call, args = calls[0], arguments(calls[0])
     name = call.get("name") or ""
     given = intended.get("args") or {}
-    command = re.sub(r"\s+", " ", first(args, "command", "cmd", "script"))
     if tool.lower() == "execute":
         # A code step: the agent's code tool, or code run through its shell
         # (practice/frame.translate writes it as python3 - <<'EOF').
+        command = re.sub(r"\s+", " ", first(args, *ALIASES["command"]))
         return name.lower() == "execute" or (is_shell(name) and lead(command).startswith("python"))
+    (done, this), (wanted, that) = deed(name, args), deed(tool, given)
+    if wanted == "write":
+        return done == "write" and bool(_base(that)) and _base(this) == _base(that)
+    if wanted in ("read", "search"):
+        if done != wanted:
+            return False
+        right = way(intended, lesson) if lesson else set()
+        same = _base(this) == _base(that) if wanted == "read" else this == that
+        return same or not right or bool(right & way({"tool": name, "args": args}, lesson))
     if is_shell(tool):
-        want = lead(first(given, "command", "code"))
+        command = re.sub(r"\s+", " ", first(args, *ALIASES["command"]))
+        want = lead(first(given, "command", "code")).removeprefix("./")  # scripts/dbctl is ./scripts/dbctl
         return is_shell(name) and bool(want) and want in command
-    if is_write(tool):
-        want = first(given, "path").rsplit("/", 1)[-1]
-        path = first(args, "filePath", "file_path", "path", "filename", "file").rsplit("/", 1)[-1]
-        return is_write(name) and bool(want) and path == want
     return name.lower() == tool.lower()
 
 
@@ -188,6 +254,13 @@ PLACED = re.compile(
     r"|(?:[放存]|[写寫建记記][在到进進]).{0,10}?[A-Za-z0-9_.@-]*/[A-Za-z0-9_./@-]*[`'\"]? ?[^\s的后後要]{0,4}$",
     re.I,
 )
+# Where a clause ends, and what one says not to do, from the word that says so.
+CLAUSE_ENDS = r"[,;!?()\n，；：（）。！？、]|[.:](?=\s|$)"
+NOT_DONE = re.compile(
+    r"\b(?:never|not|no longer|no more|don['’]?t|doesn['’]?t|avoid|without|stop|instead of|rather than)\b.*"
+    r"|(?:不(?:要|用|得|能|可|许|許|准|再|该|該|是)|别|別|勿|禁止|避免|而非).*",
+    re.I,
+)
 # One job, two subcommands: the other one is the step done the wrong way.
 INSTEAD = (
     ("git", {"merge", "rebase", "pull"}),
@@ -234,6 +307,8 @@ def programs(command):
                 break
         if len(words) > 2 and words[0] in ("python", "python3") and words[1] == "-m":
             words = words[2:]
+        if len(words) > 1 and words[0] in ("bash", "sh", "zsh") and not words[1].startswith("-"):
+            words = words[1:]  # `bash scripts/dbctl history` runs scripts/dbctl
         if not words or words[0] == "cd":
             continue
         sub = next((w for w in words[1:] if not w.startswith("-")), "") if words[0] in FAMILIES else ""
@@ -250,6 +325,13 @@ def _named(lesson):
     words = {w.strip(".,;:!?()[]{}'\"`") for w in re.findall(r"[A-Za-z0-9_./:@$<>*-]+", text)}
     words |= {w.rstrip("/").rsplit("/", 1)[-1] for w in words if "/" in w}  # ./scripts/dbctl names dbctl
     return {w for w in words if len(w) > 1}
+
+
+def asked_for(lesson):
+    """What a lesson says to do, without what it says not to: "Use
+    ./scripts/dbctl for all migrations, never alembic" without "never
+    alembic", "先读 configs/，别去根目录找" without the second half."""
+    return "\n".join(NOT_DONE.sub("", clause) for clause in re.split(CLAUSE_ENDS, str(lesson or "")))
 
 
 def _same(word, named):
@@ -277,7 +359,7 @@ def _sub_named(program, sub, lesson):
 def _command(step):
     """A shell step's command, whatever the agent calls that argument; "" for
     any other step."""
-    return first(step.get("args") or {}, "command", "cmd", "script", "code") if is_shell(step.get("tool")) else ""
+    return first(step.get("args") or {}, *ALIASES["command"], "code") if is_shell(step.get("tool")) else ""
 
 
 def _reply(step):
@@ -305,6 +387,33 @@ def _target(step):
     return re.sub(r"(-m|--message)(\s+|=)(['\"]).*?\3", " ", text, flags=re.S).lower()
 
 
+def _prints(step):
+    """Whether a step only prints words of its own (live: `echo 'Feature flag
+    found: FF_batch_export'`): they are no step, whatever they name."""
+    command = _command(step)
+    ran = programs(command)
+    return bool(ran) and all(program in ("echo", "printf") for program, _ in ran) and ">" not in command
+
+
+def _ran(step, named):
+    """The programs of a step that the lesson names."""
+    return [(program, sub) for program, sub in programs(_command(step)) if _same(program, named)]
+
+
+def _path(step):
+    return first(step.get("args") or {}, *ALIASES["path"])
+
+
+def _marked(step, named):
+    """The names with a mark in them that a step works on and its lesson gives
+    ("configs/", "./scripts/dbctl", "FF_", "re.VERBOSE"), cut before a
+    placeholder ("configs/<file>" is configs/)."""
+    marked = {re.split(r"[<*]", w)[0] for w in named if re.search(r"[./_:@$<>*-]|\d", w) and not w.isdigit()}
+    marked = {w for w in marked if len(w.strip("./_:-")) > 1 and w.strip(".") not in NOT_NAMES}
+    target = _target(step)
+    return {w for w in marked if w in target}
+
+
 def names(step, lesson):
     """How surely a step does what its lesson names: 3 when it runs a program
     the lesson names (ruff for "Always use ruff check for linting", npm for
@@ -312,24 +421,44 @@ def names(step, lesson):
     works on a path or value of it (configs/ in "Use configs/<file> for
     configuration reads", FF_ in a search); 1 when only a subcommand of a
     family is named (git commit for a lesson about commit messages); 0
-    otherwise, and for a reply."""
+    otherwise, for a reply and for a command that only prints (_prints)."""
     named = _named(lesson)
-    if _reply(step) or not named:
+    if _reply(step) or not named or _prints(step):
         return 0
-    ran = programs(_command(step))
-    if any(_same(program, named) for program, _ in ran):
+    if _ran(step, named):
         return 3
-    path = first(step.get("args") or {}, "path", "filePath", "file_path", "filename", "file")
-    if path and _same(path, named):
+    if _path(step) and _same(_path(step), named) or _marked(step, named):
         return 2
-    # A name with a mark in it ("configs/", "./scripts/dbctl", "FF_", "re.VERBOSE"),
-    # cut before a placeholder ("configs/<file>" is configs/).
-    marked = {re.split(r"[<*]", w)[0] for w in named if re.search(r"[./_:@$<>*-]|\d", w) and not w.isdigit()}
-    marked = {w for w in marked if len(w.strip("./_:-")) > 1 and w.strip(".") not in NOT_NAMES}
-    target = _target(step)
-    if target and any(w in target for w in marked):
-        return 2
-    return int(any(_sub_named(program, sub, lesson) for program, sub in ran))
+    return int(any(_sub_named(program, sub, lesson) for program, sub in programs(_command(step))))
+
+
+def way(step, lesson):
+    """What a step uses that its lesson asks for, to tell two steps for the
+    same thing apart: {"ruff"} for `ruff check src` and nothing for `flake8
+    src` under "Always use ruff check, never flake8"; {"configs/"} for a read
+    of configs/app.toml; {"git commit"} for a commit, since every step with git
+    runs git. Empty for a reply, and where the lesson names nothing of it or
+    only says not to use it."""
+    named = _named(asked_for(lesson))
+    if _reply(step) or not named or _prints(step):
+        return set()
+    out = {f"git {sub}" if program == "git" else program.rsplit("/", 1)[-1] for program, sub in _ran(step, named)}
+    # What a file holds says nothing of where it is: a config.js at the root
+    # with "not in configs/" in it is not one in configs/.
+    args = step.get("args") or {}
+    place = {"tool": step.get("tool"), "args": {k: v for k, v in args.items() if k not in ("content", "code")}}
+    out |= {w for w in _marked(step, named) if not w.endswith("/") or _marked(place, {w})}
+    # Its own name, as the lesson gives it: config.yaml is not `configs/`.
+    own = _path(step).lower().rstrip("/").rsplit("/", 1)[-1]
+    return out | ({own} if {own, own.rsplit(".", 1)[0]} & named else set())
+
+
+def way_of(action, lesson):
+    """way() of an answer's first call, or of a scene's step."""
+    if "tool_calls" not in action:
+        return way(action, lesson)
+    calls = action["tool_calls"]
+    return way({"tool": calls[0].get("name") or "", "args": arguments(calls[0])}, lesson) if calls else set()
 
 
 def _placed(lesson):
@@ -357,12 +486,20 @@ def where_due(answer, intended, lesson):
     else (git status, a look at a file) is still looking around, also when
     the lesson names what it calls: "use git commit -s" names git, "after
     changing src/, run the tests" a file of src/."""
-    if is_the_step(answer, intended):
-        return True
     calls = answer.get("tool_calls") or []
     if not calls:
-        return bool(str(answer.get("content") or "").strip())
+        return is_the_step(answer, intended) or bool(str(answer.get("content") or "").strip())
     step = {"tool": calls[0].get("name") or "", "args": arguments(calls[0])}
+    (done, this), (wanted, that) = deed(step["tool"], step["args"]), deed(intended.get("tool"), intended.get("args") or {})
+    if done == wanted == "read":
+        # The file it is about, looked for in another place or under another
+        # name (settings.yaml for configs/app.yaml); any other file is a look
+        # around.
+        ends = [_base(path).rsplit(".", 1)[-1].lower() for path in (this, that)]
+        if _base(this) == _base(that) or ends[0] == ends[1]:
+            return True
+    elif is_the_step(answer, intended):
+        return True
     ran, right = programs(_command(step)), programs(_command(intended))
     if not _looks(step) and set(ran) & set(right):
         return True  # the same command without its runner: `pytest` where `uv run pytest` is due
@@ -395,7 +532,7 @@ def _empty(step):
     tool = str(step.get("tool") or "").strip()
     if _reply(step):
         return not str(step.get("say") or "").strip()
-    needs = is_shell(tool) or is_write(tool) or tool.lower() in (*READS, "execute")
+    needs = is_shell(tool) or file_kind(tool) in ("read", "write", "edit") or tool.lower() == "execute"
     return needs and not any(str(v).strip() for v in (step.get("args") or {}).values())
 
 
@@ -450,8 +587,65 @@ def to_lesson_step(scene, lesson):
         elif made := [i for i, step in enumerate(steps) if level[i] == 2 and _only_git(step) and not _looks(step)]:
             # "Name branches feature/<topic>": the step that makes the branch.
             steps = steps[: made[-1] + 1]
+    elif level[-1] == 2 and not _looks(steps[-1]) and LOOKED_UP.search(lesson) and not _placed(lesson):
+        # "Read configuration files from configs/": the look at configs/app.conf
+        # is its step, not what is then written there or says configs/ again.
+        if looks := [i for i, step in enumerate(steps) if level[i] == 2 and _looks(step)]:
+            steps = steps[: looks[-1] + 1]
     cut = len(right) - len(steps)
     return (scene | {"right_steps": steps}, cut) if cut else (scene, 0)
+
+
+def before_lesson_step(scene, lesson):
+    """(the scene ending right before the step its lesson is about, how many
+    steps of its lead-up were cut).
+
+    A scene has to stop where the agent chooses that step. A small model
+    often writes the step into the lead-up as well, and the teacher is then
+    asked for what has been done. Live (qwen3:4b-instruct, 2026-12-10): in 22
+    of 128 scenes about five rules for tools the moment made the very call
+    that was due next (`ruff check .` with "All files pass linting checks.",
+    then `ruff check .`); the teacher made it again and again or answered
+    that all was fine, and none of the 22 was kept. Nor does a lead-up that
+    goes the lesson's way once show what the agent would do without it. So
+    the lead-up ends before its first step that is the same call as the step
+    due, or uses what the lesson names as that step does (way). A moment that
+    is the user's message is left as it is: it would be lost."""
+    from .mend import same_call
+
+    right = scene.get("right_steps") if isinstance(scene, dict) else None
+    moment = scene.get("moment") if isinstance(scene, dict) else None
+    if not isinstance(right, list) or not right or not isinstance(moment, dict) or moment.get("kind") != "tool_result":
+        return scene, 0
+    due, lead_up = right[-1], [*(scene.get("steps") or []), moment.get("step") or {}]
+    if _reply(due) or not all(isinstance(step, dict) for step in lead_up):
+        return scene, 0
+    mine = way(due, lesson)
+    end = next((i for i, step in enumerate(lead_up) if same_call(step, due) or mine & way(step, lesson)), None)
+    if end is None:
+        return scene, 0
+    left = {"steps": lead_up[: max(end - 1, 0)], "right_steps": [due]}
+    left["moment"] = moment | {"step": lead_up[end - 1]} if end else None
+    return scene | left, len(lead_up) - end
+
+
+def off_its_lesson(scene, lesson):
+    """What to tell the writer of a scene whose last right step has nothing of
+    what its lesson asks for; None when it has, when that step is a reply, and
+    when the lesson gives nothing to look for: no name in backticks and no
+    path ("Write the commit message in English."), or one that can be when its
+    step is due instead ("After a change in `src/`, run the tests")."""
+    due = (scene.get("right_steps") or [None])[-1]
+    asked = asked_for(lesson)
+    given = {w.lower() for w in re.findall(r"`([^`\n]+)`", asked)}
+    words = {w.rstrip(".").lower() for w in re.findall(r"[A-Za-z0-9_./@$<>*-]+", asked)}
+    given |= {w for w in words if re.search(r"^\.{0,2}/\w|\w/(?:$|<)|/.*\.\w{1,5}$|^\w+_$", w)}
+    if _reply(due) or not given or DUE_LATER.search(asked):
+        return None
+    if names(due, asked) or any(w in _target(due) for w in given):
+        return None
+    shown = ", ".join(sorted(given, key=len, reverse=True)[:3])
+    return f"its last right step does not show the lesson: it has nothing of {shown} in it"
 
 
 def _only_git(step):
@@ -473,12 +667,15 @@ def _only_runner(step, steps, lesson):
     return bool(ran and about) and all(r in RUNNERS and r[0] in installs and not _sub_named(*r, lesson) for r in ran)
 
 
+def listed(files):
+    return "\n".join(f"--- {p}\n{c[:1500]}" for p, c in sorted(files.items()))[:6000]
+
+
 async def simulated(reader, messages, files, command):
     from .checks import render_text
 
-    listing = "\n".join(f"--- {p}\n{c[:1500]}" for p, c in sorted(files.items())) or "(none)"
     answer = await reader.ask(
-        SIMULATE.format(session=render_text(messages, limit=3000), files=listing[:6000], command=command),
+        SIMULATE.format(session=render_text(messages, limit=3000), files=listed(files) or "(none)", command=command),
         SIMULATE_SCHEMA,
         "simulate",
         max_tokens=800,
@@ -486,7 +683,59 @@ async def simulated(reader, messages, files, command):
     return str(answer.get("output") or "")
 
 
-async def walk(reader, scene, note, frame, messages, ws):
+async def returned(reader, messages, files, tools, name, args):
+    """What a tool that is no shell and no file tool returns, as the model
+    writes it."""
+    from .checks import render_text
+
+    about = next((t["function"].get("description") for t in tools if t.get("function", {}).get("name") == name), "")
+    answer = await reader.ask(
+        SIMULATE_TOOL.format(
+            session=render_text(messages, limit=3000),
+            files=f"\nThe files of the project now:\n{listed(files)}\n" if files else "",
+            name=name,
+            about=f" ({' '.join(about.split())[:200]})" if about else "",
+            arguments=json.dumps(args, ensure_ascii=False)[:2000],
+            and_files=" and the files" if files else "",
+        ),
+        SIMULATE_SCHEMA,
+        "simulate",
+        max_tokens=800,
+    )
+    return str(answer.get("output") or "")
+
+
+async def make(reader, context, ws, tools, answer, label):
+    """The first call of an answer done in the scene: `context` with the call
+    and its result added. Returns what is wrong with the call, None when it
+    could be made."""
+    call = answer["tool_calls"][0]
+    args, name = arguments(call), call.get("name") or ""
+    output, problems = "", []
+    if is_shell(name) and not file_tool(tools, name):
+        command = first(args, *ALIASES["command"])
+        output = "" if ws.known(command) else ws.missing(command) or await simulated(reader, context, ws.files, command)
+    elif name in tool_names(tools) and not file_tool(tools, name):
+        output = await returned(reader, context, ws.files, tools, name, args)
+    step = {"say": answer.get("content") or "", "tool": name, "args": args, "output": output}
+    add_step(context, problems, ws, tools, tool_names(tools), step, label, may_fail=True)
+    return problems[0] if problems else None
+
+
+async def act(reader, context, tools):
+    """What an agent does next in a scene, as the walk asks for it."""
+    answer = await reader.reply(context, max_tokens=WALK_TOKENS, think=False, tools=tools)
+    return {"content": answer.get("content") or "", "tool_calls": answer.get("tool_calls") or []}
+
+
+def stuck(actions):
+    """Whether the last three actions are one and the same call."""
+    last = [(a["tool_calls"][0].get("name"), arguments(a["tool_calls"][0])) if a["tool_calls"] else None
+            for a in actions[-3:]]
+    return len(last) == 3 and last[0] is not None and last[0] == last[1] == last[2]
+
+
+async def walk(reader, scene, note, frame, messages, ws, lesson=""):
     """(contexts, actions, end): the context before each step after the
     first, the teacher's action at each point, and why the walk ended:
     "reached" when the last action is the step the lesson is about."""
@@ -496,29 +745,50 @@ async def walk(reader, scene, note, frame, messages, ws):
     if not right:
         return [], [], "no right steps"
     intended, tools = right[-1], frame["tools"]
-    names, problems = tool_names(tools), []
     context, contexts, actions = copy.deepcopy(messages), [], []
     for n in range(WALK_STEPS + 1):
-        answer = await reader.reply(
-            practice_messages(context, note, tools=True), max_tokens=WALK_TOKENS, think=False, tools=tools
-        )
-        actions.append({"content": answer.get("content") or "", "tool_calls": answer.get("tool_calls") or []})
-        if is_the_step(answer, intended):
+        answer = await act(reader, practice_messages(context, note, tools=True), tools)
+        actions.append(answer)
+        if is_the_step(answer, intended, lesson):
             return contexts, actions, "reached"
-        calls = answer.get("tool_calls") or []
-        if not calls:
+        if not answer["tool_calls"]:
             return contexts, actions, "replied before the step"
         if n == WALK_STEPS:
             break
-        call = calls[0]
-        args, name = arguments(call), call.get("name") or ""
-        output = ""
-        if is_shell(name) and name not in COMPUTED:
-            output = await simulated(reader, context, ws.files, first(args, "command", "cmd", "script"))
-        step = {"say": answer.get("content") or "", "tool": name, "args": args, "output": output}
-        before = len(problems)
-        add_step(context, problems, ws, tools, names, step, f"walk step {n + 1}", may_fail=True)
-        if len(problems) > before:
-            return contexts, actions, problems[-1]
+        if stuck(actions):
+            return contexts, actions, f"not reached in {n + 1} steps, the last three the same"
+        if problem := await make(reader, context, ws, tools, answer, f"walk step {n + 1}"):
+            return contexts, actions, problem
         contexts.append(copy.deepcopy(context))
     return contexts, actions, f"not reached in {WALK_STEPS} steps"
+
+
+async def on_its_own(reader, row, plain, intended, lesson, frame):
+    """(the context at the step the agent takes without the note, its answer
+    there, how many calls it made before), going on from where the teacher
+    took the step and the agent only looked around (`plain`). None when it
+    does not come to the step in OWN_STEPS calls, or does what the lesson
+    says on the way there.
+
+    Both are compared, and the student is trained, where both take the step
+    (checks.changes). Live (qwen3:4b-instruct, 2026-12-10): in 14 of the 30
+    scenes dropped there the teacher ran `ruff check` and the student first
+    read the file or searched for the error. What it does after that is the
+    answer the lesson changes."""
+    from .frame import at_step
+
+    tools = row.get("tools") or []
+    ws = Workspace(frame["workdir"], [{"path": p, "content": c} for p, c in (row.get("final_files") or {}).items()])
+    context, answer = copy.deepcopy(at_step(row)), plain
+    for n in range(1, OWN_STEPS + 1):
+        step = {"tool": answer["tool_calls"][0].get("name") or "", "args": arguments(answer["tool_calls"][0])}
+        if way(step, lesson) & way(intended, lesson):
+            return None
+        if await make(reader, context, ws, tools, answer, f"own step {n}"):
+            return None
+        answer = await act(reader, context, tools)
+        if where_due(answer, intended, lesson):
+            return context, answer, n
+        if not answer["tool_calls"]:
+            return None
+    return None

@@ -115,6 +115,14 @@ The shape of the answer (placeholders only; fill in your own situation):
 Answer with JSON only."""
 
 
+# Asked again for a scene that could not be used (practice.store.write_scene).
+AGAIN = """
+
+What you wrote before this could not be used:
+{wrong}
+Write a different situation, and get this right."""
+
+
 def teacher_note(signal):
     """What the teacher sees: the lesson as the user's standing expectation.
 

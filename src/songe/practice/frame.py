@@ -7,6 +7,8 @@ swapped for the dream's project folder. The conversation is built by code:
 
 - read, grep, glob, edit and write are computed from the dream's files, in
   opencode's own result formats, so these results are always consistent;
+  another agent's own file tools (Read, read_file, search_code) are computed
+  too, as plain text (file_tool, Workspace.result);
 - a step whose tool the agent lacks is translated to the agent's own tool
   (pi has bash, not grep, glob or shell: see translate), its output computed
   from the files as that command would print it;
@@ -134,12 +136,15 @@ class Workspace:
                 if fnmatch.fnmatch(r, pattern) or fnmatch.fnmatch(r, pattern.replace("**/", ""))]
         return "\n".join(hits) if hits else "No files found", True
 
-    def grep_lines(self, pattern, path=""):
-        """`grep -rn` output (path:line:text), from the files."""
+    def grep_lines(self, pattern, path="", literal=False):
+        """`grep -rn` output (path:line:text), from the files. literal: a
+        pattern that is no regular expression is looked for as it is."""
         try:
             rx = re.compile(pattern or "")
         except re.error:
-            return f"grep: Invalid regular expression: {pattern}"
+            if not literal:
+                return f"grep: Invalid regular expression: {pattern}"
+            rx = re.compile(re.escape(pattern))
         base = self.rel(path) if path else ""
         out = []
         for rel, text in sorted(self.files.items()):
@@ -155,22 +160,74 @@ class Workspace:
                          if fnmatch.fnmatch(r, pattern) or fnmatch.fnmatch(r, pattern.replace("**/", ""))
                          or ("/" not in pattern and fnmatch.fnmatch(PurePosixPath(r).name, pattern)))
 
-    def shell(self, command, output):
-        """ls and cat from the files; anything else is the dream's own text."""
+    def result(self, kind, args, opencode=False):
+        """(what a file tool of this kind returns, whether it worked). In
+        opencode's format for its own tools; for any other agent's as plain
+        text: the file as it is, `grep -rn` lines, a path on each line, an
+        error's message alone."""
+        given = {name: next((args[a] for a in known if a in args), None) for name, known in ALIASES.items()}
+        if not opencode:
+            if kind == "read" and (rel := self.rel(given["path"])) in self.files:
+                return self.files[rel] or "(the file is empty)", True
+            if kind == "grep":
+                return self.grep_lines(given["pattern"], given["path"], literal=True) or "No matches found.", True
+            if kind == "glob":
+                return re.sub(r"(?m)^\./", "", self.find_lines(given["pattern"])) or "No files found.", True
+        result, ok = getattr(self, kind)(given | {"oldString": given["old"], "newString": given["new"]})
+        return (result if ok or opencode else json.loads(result)["error"]["message"]), ok
+
+    def _plain(self, command):
+        """(what it is, its file, its text) of a shell command plain enough to
+        know its result without running it: `ls`, `cat <file>`, and a write
+        of a text into a file (cat <<EOF, echo); None for any other."""
         cmd = re.sub(r"^\s*cd \S+\s*&&\s*", "", command or "").strip()
         if re.fullmatch(r"ls( -[a-zA-Z]+)?( \.)?", cmd):
+            return "ls", "", ""
+        if m := re.fullmatch(r"cat (\S+)", cmd):
+            return ("cat", self.rel(m[1]), "") if self.rel(m[1]) in self.files else None
+        path = r"(?P<q>['\"]?)(?P<path>[\w./@-]+)(?P=q)"
+        here = r"<<-?\s*(?P<e>['\"]?)(?P<end>\w+)(?P=e)"
+        for form in (rf"cat\s*(?P<to>>>?)\s*{path}\s*{here}[ ]*\n(?P<text>.*?)\n?(?P=end)",
+                     rf"cat\s*{here}\s*(?P<to>>>?)\s*{path}[ ]*\n(?P<text>.*?)\n?(?P=end)",
+                     rf"echo\s+(?P<s>['\"])(?P<text>(?:(?!(?P=s)).)*)(?P=s)\s*(?P<to>>>?)\s*{path}"):
+            if m := re.fullmatch(form, cmd, re.S):
+                return m["to"], self.rel(m["path"]), m["text"] + "\n"
+        return None
+
+    def known(self, command):
+        """Whether shell() knows what a command gives without being told."""
+        return self._plain(command) is not None
+
+    def missing(self, command):
+        """What `cat` says of a file that is not there, as read says it is
+        not; "" for any other command."""
+        m = re.fullmatch(r"\s*(?:cd \S+\s*&&\s*)?cat ([\w./@~-]+)\s*", command or "")
+        return f"cat: {m[1]}: No such file or directory" if m and self.rel(m[1]) not in self.files else ""
+
+    def shell(self, command, output):
+        """ls, cat and a plain write from and to the files; anything else is
+        the dream's own text."""
+        kind, path, text = self._plain(command) or ("", "", "")
+        if kind == "ls":
             return "\n".join(sorted({r.split("/")[0] for r in self.files})), True
-        m = re.fullmatch(r"cat (\S+)", cmd)
-        if m and self.rel(m.group(1)) in self.files:
-            return self.files[self.rel(m.group(1))], True
+        if kind == "cat":
+            return self.files[path], True
+        if kind:
+            # An agent with no tool to write files writes them this way, and
+            # reads them back in the next step.
+            self.files[path] = (self.files.get(path) or "" if kind == ">>" else "") + text
+            return "", True
         return output or "", True
 
 
 # Generic argument names in a scene, and what a real tool may call them.
 ALIASES = {
-    "path": ("filePath", "file_path", "path", "filename", "file"),
+    "path": ("filePath", "file_path", "path", "filename", "file", "absolute_path", "target_file"),
     "content": ("content", "text", "contents"),
     "command": ("command", "cmd", "script"),
+    "pattern": ("pattern", "query", "regex"),
+    "old": ("oldString", "old_string", "oldText", "old_text", "old_str"),
+    "new": ("newString", "new_string", "newText", "new_text", "new_str"),
 }
 
 COMPUTED = {"read": "read", "write": "write", "edit": "edit", "grep": "grep", "glob": "glob"}
@@ -179,6 +236,53 @@ COMPUTED = {"read": "read", "write": "write", "edit": "edit", "grep": "grep", "g
 SHELLS = ("bash", "shell", "run_shell_command", "run_command", "execute_command", "terminal")
 READS = ("read", "read_file", "view")
 WRITES = ("write", "write_file", "create_file")
+GREPS = ("grep", "grep_search", "search_code", "search_files", "search_file_content", "ripgrep")
+GLOBS = ("glob", "find_files", "file_search")
+
+# The file tools by the names agents give them (opencode, Pi, Claude Code,
+# Codex, Cline, Gemini CLI), compared without case or punctuation as
+# reading.views.QUIET does, and what each has to take (ALIASES) to be one.
+FILE_TOOLS = {
+    "read": ((*READS, "view_file", "open_file"), ("path",)),
+    "write": ((*WRITES, "write_to_file"), ("path", "content")),
+    "edit": (("edit", "edit_file", "replace", "str_replace", "replace_string_in_file"), ("path", "old", "new")),
+    "grep": (GREPS, ("pattern",)),
+    "glob": (GLOBS, ("pattern",)),
+}
+
+
+def is_shell(name):
+    """A shell tool in any agent's own name and case (bash, Bash, run_shell)."""
+    name = str(name or "").lower()
+    return name in SHELLS or bool(re.search(r"bash|shell|terminal", name))
+
+
+def plain_name(name):
+    """A tool's name without case, punctuation or the server it comes from:
+    "readfile" for read_file, ReadFile and mcp__files__read_file."""
+    return re.sub(r"[^a-z0-9]", "", str(name or "").rsplit("__", 1)[-1].lower())
+
+
+def file_kind(name):
+    """Which file tool a name stands for, whatever the tool takes."""
+    plain = plain_name(name)
+    return next((kind for kind, (known, _) in FILE_TOOLS.items() if plain in map(plain_name, known)), None)
+
+
+def file_tool(tools, name):
+    """Which of the file tools an agent's own tool is, None for any other.
+
+    Only opencode's exact names were computed from the scene's files. Any
+    other agent's read_file and search_code returned nothing, whatever was in
+    the file (live, 2026-12-10, an agent with run_command, read_file and
+    search_code: in 50 of 128 scenes a read or a search had come back empty,
+    and none of them was kept; the teacher made the same call up to seven
+    times, or said that the file was empty). A tool of the same name that
+    does not take what a file tool needs (a mail agent's view(id)) is none."""
+    if name in COMPUTED:
+        return COMPUTED[name]
+    kind, props = file_kind(name), (tool_schema(tools, name) or {}).get("properties") or {}
+    return kind if kind and all(any(a in props for a in ALIASES[n]) for n in FILE_TOOLS[kind][1]) else None
 
 
 def generic_args(step):
@@ -213,10 +317,13 @@ def translate(step, names, ws):
         return {**step, "tool": shell, "args": {"command": command}, "output": output}
 
     if name in ("shell", "execute") and shell:
-        if name == "execute":
+        if name == "execute" and (args.get("code") or not args.get("command")):
             return via_shell("python3 - <<'EOF'\n" + (args.get("code") or "") + "\nEOF", step.get("output") or "")
         command = args.get("command") or ""
         return via_shell(command, ws.shell(command, step.get("output"))[0])
+    for generic, known in (("grep", GREPS), ("glob", GLOBS)):
+        if name == generic and (real := own_tool(names, known)):
+            return {**step, "tool": real}
     if name == "grep" and shell:
         pattern = args.get("pattern") or ""
         command = f"grep -rn {shlex.quote(pattern)} {shlex.quote(path) if path else '.'}"
@@ -237,6 +344,8 @@ def translate(step, names, ws):
         real = own_tool(names, WRITES)
         if real:
             return {**step, "tool": real}
+        if shell and not path:
+            return via_shell("", "")  # a write that names no file is no step that can be made
         if shell:
             content = args.get("content") or args.get("code") or ""
             ws.write({"path": path, "content": content})
@@ -355,6 +464,7 @@ def add_step(messages, problems, ws, tools, names, step, label, may_fail=False):
         name, translated = step["tool"], True
     schema = tool_schema(tools, name)
     props = schema.get("properties") or {}
+    kind = file_tool(tools, name)
     args = {}
     given = step.get("args") or {}
     if isinstance(given, list):  # name/value pairs
@@ -387,7 +497,7 @@ def add_step(messages, problems, ws, tools, names, step, label, may_fail=False):
             # code instead of content).
             # Every field is always present (empty ones dropped), so an empty
             # content must not block it (live: 47 writes "missing content").
-            if name in WRITES and key == "code" and not given.get("content"):
+            if kind == "write" and key == "code" and not given.get("content"):
                 args[next((a for a in ALIASES["content"] if a in props), "content")] = value
             continue
         try:
@@ -401,17 +511,20 @@ def add_step(messages, problems, ws, tools, names, step, label, may_fail=False):
         if want in props and want not in args and given.get(have):
             args[want] = given[have]
     for key in schema.get("required") or []:
+        if key not in args and kind in ("grep", "glob") and key in ALIASES["path"]:
+            args[key] = "."  # a search with no folder named is one of the whole project
         if key not in args:
             problems.append(f"{label}: {name} is missing required argument {key!r}")
-    if translated and name not in COMPUTED:
+    if translated and not kind:
         result, ok = step.get("output") or "", True  # computed in translate
-    elif name in COMPUTED:
-        result, ok = getattr(ws, COMPUTED[name])(args)
+    elif kind:
+        result, ok = ws.result(kind, args, opencode=name in COMPUTED)
         if not ok and not may_fail:
-            problems.append(f"{label}: {name} failed: {json.loads(result)['error']['message'][:120]}")
-    elif name == "shell" or name in SHELLS:
+            said = json.loads(result)["error"]["message"] if name in COMPUTED else result
+            problems.append(f"{label}: {name} failed: {said[:120]}")
+    elif is_shell(name):
         # The agent's own shell (pi: bash) like the scene's: ls and cat from the files.
-        result, ok = ws.shell(args.get("command"), step.get("output"))
+        result, ok = ws.shell(next((args[a] for a in ALIASES["command"] if a in args), ""), step.get("output"))
     else:
         result, ok = step.get("output") or "", True
     call_id = uuid.uuid4().hex[:24]
