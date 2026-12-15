@@ -34,6 +34,8 @@ What changed in each release of Songe, from the pull requests merged into
   refused (#387).
 - Matching lessons and notes against each other is much faster on large lesson
   sets (#422).
+- Results from tools whose names are capitalized, such as Bash or Edit, are no
+  longer missed when learning from a conversation.
 
 ### Machines and model servers
 - Long checks no longer leave memory held by the built-in model server piling up between rows, which could stop a Dream that was within its predicted memory.
