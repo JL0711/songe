@@ -284,6 +284,17 @@ def _transformers_reads(source):
     """Whether transformers can read this GGUF's architecture (metadata only,
     no tensors), as the converter would."""
     try:
+        from gguf import GGUFReader
+
+        split = GGUFReader(str(source), mode="r").get_field("split.count")
+        if split is not None and int(split.contents()) > 1:
+            # The first of several files (llama-gguf-split): its weights are
+            # in all of them, and the converter reads only this one, writing a
+            # model whose other layers are random.
+            return False
+    except Exception:  # noqa: BLE001 - a damaged file is the converter's to report
+        pass
+    try:
         from transformers.modeling_gguf_pytorch_utils import load_gguf_checkpoint
     except ImportError:
         return True  # Cannot tell here; the converter itself says.

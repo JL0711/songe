@@ -34,6 +34,51 @@ def test_an_architecture_nothing_can_train_says_so_plainly(tmp_path, monkeypatch
     assert problem == "Songe cannot train inkling2_loop from a GGUF file · it keeps teaching it with notes."
 
 
+def write_split_gguf(path, *, count):
+    """The first file of a model llama.cpp's gguf-split cut into `count` files:
+    all the metadata and its share of the tensors."""
+    import gguf
+    import numpy as np
+    from gguf import Keys
+
+    writer = gguf.GGUFWriter(path, "llama")
+    writer.add_file_type(15)
+    writer.add_uint16(Keys.Split.LLM_KV_SPLIT_NO, 0)
+    writer.add_uint16(Keys.Split.LLM_KV_SPLIT_COUNT, count)
+    writer.add_int32(Keys.Split.LLM_KV_SPLIT_TENSORS_COUNT, 2 * count)
+    writer.add_tensor("test.weight", np.ones((32, 32), dtype=np.float32))
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+    return path
+
+
+def test_the_first_file_of_a_split_gguf_is_not_converted_alone(tmp_path, monkeypatch):
+    """The model is in all its files and the converter reads one: the other
+    layers came out random, and training and the check ran on that."""
+    platform = fake_platform(tmp_path / "data")
+    reader = SimpleNamespace(load_gguf_checkpoint=lambda path, return_tensors=False: None)  # reads the architecture
+    monkeypatch.setitem(sys.modules, "transformers", SimpleNamespace(modeling_gguf_pytorch_utils=reader))
+    monkeypatch.setitem(sys.modules, "transformers.modeling_gguf_pytorch_utils", reader)
+    monkeypatch.setattr("shutil.disk_usage", lambda path: SimpleNamespace(free=2**40))
+    calls = []
+
+    def runner(argv, **kwargs):
+        calls.append(argv)
+        raise RuntimeError("conversion failed · songe doctor")
+
+    split = write_split_gguf(tmp_path / "Big-00001-of-00002.gguf", count=2)
+    with pytest.raises(ValueError) as stopped:
+        trainable_base(ModelRef("llamacpp", "big", "gguf", split, "llama"), "torch", platform, runner=runner)
+    assert str(stopped.value) == wording.gguf_untrainable("llama")
+    assert calls == []  # nothing converted
+    whole = write_split_gguf(tmp_path / "Whole.gguf", count=1)  # one file is not a split one
+    with pytest.raises(RuntimeError, match="conversion failed"):
+        trainable_base(ModelRef("llamacpp", "whole", "gguf", whole, "llama"), "torch", platform, runner=runner)
+    assert len(calls) == 1
+
+
 def test_a_damaged_gguf_is_left_to_the_converter(tmp_path, monkeypatch):
     platform = fake_platform(tmp_path / "data")
     source = write_gguf(tmp_path / "q.gguf")
