@@ -900,6 +900,101 @@ def test_a_note_leaves_only_when_the_candidate_follows_its_lesson_without_it(sto
     assert all("- Use uv." in p and "Use pnpm." not in p for p in pnpm)
 
 
+def test_a_notes_test_kept_in_the_journal_is_of_the_notes_that_stood_beside_it(store, monkeypatch):
+    """A check interrupted and resumed after a Quick Dream put another note in
+    the prompt read back the result kept for the first notes. Live: a version
+    that used uv on every request did not with a pnpm note beside it."""
+    import contextlib
+
+    from songe import quick
+    from songe.sleep import judged
+
+    monkeypatch.setattr(judged, "paired_prompts", lambda tok, step, config: (
+        step["id"] + "|" + "".join(m["content"] for m in step["context"] if m["role"] == "system"), None))
+    monkeypatch.setattr(judged, "render", lambda tok, messages, tools, **kw: messages[0]["content"])
+    monkeypatch.setattr(judged, "answer", lambda text, tok, tools: {"text": text, "tool_calls": [], "valid": True})
+    monkeypatch.setattr(practice_pool, "held_out", lambda signal, extra=(), scene=None, trained=(): True)
+
+    class Fake:
+        tokenizer = config = None
+
+        def base(self):
+            return contextlib.nullcontext()
+
+        def sample(self, prompt, seed=None, *, deterministic=False, max_tokens=None):
+            if "Answer A:" not in prompt:  # the candidate: a pnpm note beside it upsets its uv habit
+                return [], "npm install x" if "Use pnpm." in prompt else "uv add x", None
+            a, b = prompt.split("Answer A:")[1].split("Answer B:")
+            follows = [int("uv add" in x) for x in (a, b)]
+            return [], '{"follows": "%s"}' % {(1, 1): "both", (1, 0): "A", (0, 1): "B", (0, 0): "neither"}[
+                tuple(follows)], None
+
+    class Journal(dict):
+        def unit(self, name, fn):
+            if name not in self:
+                self[name] = fn()
+            return self[name]
+
+    row = {"id": "uv#0", "signal_id": "uv", "tools": [], "teacher_note": "Lesson: uv",
+           "messages": [{"role": "user", "content": "request uv 0"}],
+           "teacher_answer": {"content": "Run `uv add package` in the project folder.", "finished": True}}
+    with store.connect() as db:
+        db.execute('INSERT INTO practice(id,model_id,signal_id,payload,kept,"drop",created)'
+                   " VALUES (?,?,?,?,1,NULL,0)", (row["id"], store.model_id, "uv", json.dumps(row)))
+    uv = {"id": "l1", "text": "Use uv.", "signals": ["uv"]}
+    store.set(quick.KEY, {"version": 1, "updated_at": None, "removed": [], "lessons": [uv]})
+    journal = Journal()
+    first = judged.learned_lessons(Fake(), journal, store, "scale-1.0", lambda: None)
+    assert [(r["id"], r["learned"]) for r in first] == [("l1", True)]
+    store.set(quick.KEY, {"version": 2, "updated_at": None, "removed": [], "lessons": [
+        uv, {"id": "l2", "text": "Use pnpm.", "signals": ["pnpm"]}]})
+    again = judged.learned_lessons(Fake(), journal, store, "scale-1.0", lambda: None)
+    assert [(r["id"], r["learned"]) for r in again if r["id"] == "l1"] == [("l1", False)]
+
+
+def test_a_verdict_kept_in_the_journal_is_of_the_answers_it_was_asked_about(monkeypatch):
+    """The same moment is answered again when the notes in the prompt change
+    between two slices of a check, and the verdict kept for the first two
+    answers said nothing of the second two."""
+    import contextlib
+
+    from songe.sleep import judged
+
+    monkeypatch.setattr(judged, "render", lambda tok, messages, tools, **kw: messages[0]["content"])
+
+    class Fake:
+        tokenizer = config = None
+
+        def base(self):
+            return contextlib.nullcontext()
+
+        def sample(self, prompt, seed=None, *, deterministic=False, max_tokens=None):
+            return [], '{"follows": "%s"}' % ("yes" if "uv add" in prompt else "no"), None
+
+    class Journal(dict):
+        def load(self, name, default):
+            return self.get(name, default)
+
+        def unit(self, name, fn):
+            if name not in self:
+                self[name] = fn()
+            return self[name]
+
+    def said(command):
+        return {"text": "", "tool_calls": [{"name": "shell", "arguments": {"command": command}}], "valid": True}
+
+    step = {"id": "s0", "conversation": "c0", "context": [{"role": "user", "content": "install requests"}],
+            "hindsight": [{"role": "user", "content": "use uv, not pip"}]}
+    journal = Journal()
+    first = judged.judge(Fake(), journal, [step], {"s0": said("pip install requests")},
+                         {"s0": said("uv add requests")}, "scale-1.0", lambda: None)
+    assert [(r["outcome"], r["by"]) for r in first] == [("win", "judge")]
+    # A note now in the prompt: the version in use writes what the candidate does.
+    again = judged.judge(Fake(), journal, [step], {"s0": said("uv add requests")},
+                         {"s0": said("uv add requests")}, "scale-1.0", lambda: None)
+    assert [(r["outcome"], r["by"]) for r in again] == [("tie", "same")]
+
+
 def test_a_note_practised_in_two_conversations_keeps_one_for_its_test(store):
     """A note can leave only when its lesson is followed on practice that was
     not trained. One lesson in five held out left half the notes with nothing

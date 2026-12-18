@@ -601,8 +601,16 @@ def judge(backend, journal, steps, before, after, name, check, store=None):
     same at every strength: its cloud verdict is asked once a Dream, not
     once per strength (live: 6 of 22 judge calls of a night repeated a
     question already answered)."""
+    from ..steps import digest
+
+    # A verdict is of the two answers it was asked of. The same moment is
+    # answered again when the notes in the prompt change (a Quick Dream between
+    # two slices of the check), and a verdict kept for the first pair says
+    # nothing of the second.
+    pair = {s["id"]: digest([before[s["id"]], after[s["id"]]])[:16] for s in steps}
+
     def key(sid):
-        return f"judged-{RULE}-{name}-verdict-{sid}"
+        return f"judged-{RULE}-{name}-verdict-{pair[sid]}-{sid}"
 
     def ask_once(step, answer):
         found = hashlib.sha256(prompt_for(step, answer).encode("utf-8")).hexdigest()[:20]
@@ -610,14 +618,12 @@ def judge(backend, journal, steps, before, after, name, check, store=None):
 
     asked = {}
     if store is not None and batched(store):
-        from ..steps import digest
-
         pending = [s for s in steps if journal.load(key(s["id"]), None) is None]
         if pending:
             # Kept too, under these moments: a Dream stopped before every
             # outcome was written does not pay for these calls again.
             asked = journal.unit(
-                f"judged-{RULE}-{name}-cloud-{digest(' '.join(s['id'] for s in steps))[:16]}",
+                f"judged-{RULE}-{name}-cloud-{digest(' '.join(pair[s['id']] for s in steps))[:16]}",
                 lambda: asked_up_front(store, pending, before, after),
             )
     rows = []
@@ -683,10 +689,15 @@ def learned(backend, journal, lessons, scenes, name, check):
     lesson with no held-out scene cannot be shown learned, so its note
     stays."""
     from .. import quick
+    from ..steps import digest
 
     out = []
     for lesson in lessons:
         beside = quick.block([other for other in lessons if other.get("id") != lesson.get("id")])
+        # The test is of the candidate with these notes beside it: kept under
+        # them, as the check's answers are (answers), so a note added or
+        # changed by a Quick Dream between two slices is asked again.
+        served = [digest(beside)[:16]] if beside else []
         own = {
             s["id"]: s
             for signal in lesson.get("signals") or []
@@ -698,7 +709,7 @@ def learned(backend, journal, lessons, scenes, name, check):
         for step in own:
             check()
             passed += bool(journal.unit(
-                f"learned-{name}-{step['id']}",
+                "-".join(["learned", name, *served, step["id"]]),
                 lambda step=step, beside=beside: follows(
                     backend, step, write(backend, step, LEARNED_TOKENS, notes=beside)
                 ),
