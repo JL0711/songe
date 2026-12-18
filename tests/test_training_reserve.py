@@ -193,6 +193,40 @@ def test_a_larger_size_takes_no_less_than_a_smaller_one_was_measured_to(asked):
     assert tight is None or tight["host_bytes"] == 3710 * MB
 
 
+def test_a_night_that_outgrew_what_it_was_let_in_with_is_sized_for_it(monkeypatch, store, asked):
+    """Its first training step took 3.96 GB where the measuring run's took 3.71.
+    With 7.2 GB free it was let in for 3.71, stopped at the floor in that step,
+    and again at every try: 37 times in 12 simulated hours."""
+    store.set("calibration", {"rows": measured()})
+    assert choose_size(asked, store.get("calibration"), laptop(available=7200), {})
+
+    def floor(rss):
+        stop = run_guard(
+            monkeypatch,
+            [Memory(TOTAL, 3300 * MB)],
+            baseline=Snapshot(TOTAL, 7200 * MB),
+            rss=[rss * MB],
+            predicted_peak_bytes=8300 * MB,
+            prediction_error_bytes=415 * MB,
+            margin=MARGIN,
+            reserved_bytes=3710 * MB,
+            events=True,
+        )[0][1]
+        assert stop.stop_reason["rule"] == "memory_margin"
+        return {"stop_reason": stop.stop_reason}
+
+    # Within what it was let in with: another program took the memory.
+    assert sizing.learn_peak(store, floor(3500)) is None
+    # The export under way, admitted when it began: its size is no overrun.
+    assert sizing.learn_peak(store, floor(8200)) is None
+    assert sizing.learn_peak(store, floor(3960)) == 1.174
+    learned = store.get("calibration")
+    assert choose_size(asked, learned, laptop(available=7200), {}) is None
+    assert choose_size(asked, learned, laptop(available=7800), {})["host_bytes"] == pytest.approx(
+        3710 * MB * 1.174, abs=MB
+    )
+
+
 def test_a_long_teacher_is_part_of_what_training_needs(asked):
     teacher = {"teacher_sequence": 4000, "host_peak_bytes": 5 * GB, "device_peak_bytes": 10 * GB}
     chosen = choose_size(

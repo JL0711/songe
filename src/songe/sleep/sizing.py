@@ -233,6 +233,18 @@ def learn_peak(store, stop, free_after=(), own=None):
         key = "peak_correction"
         observed = (trigger.get("observed") or {}).get("tree_rss_bytes")
         predicted = prediction.get("peak_bytes")
+    elif trigger.get("rule") == "memory_margin":
+        # A night let in with the room its training was measured to need took
+        # a little more (within the error a run may differ by) and was stopped
+        # at the floor, and again at every try. Beyond that error it is a later
+        # part, admitted on its own: its size is no overrun.
+        key = "peak_correction"
+        observed = (trigger.get("observed") or {}).get("tree_rss_bytes")
+        predicted = prediction.get("reserved_bytes")
+        if not predicted or not observed or not (
+            predicted < observed <= predicted + prediction.get("error_bytes", 0)
+        ):
+            return None
     elif trigger.get("rule") == "device_prediction_exceeded":
         key = "device_peak_correction"
         used = []

@@ -754,6 +754,7 @@ def guard(
     last = None
     prediction = {
         "peak_bytes": predicted_peak_bytes,
+        "reserved_bytes": reserved_bytes,
         "error_bytes": prediction_error_bytes,
         "device_peak_bytes": predicted_device_bytes,
         "device_error_bytes": device_prediction_error_bytes,
