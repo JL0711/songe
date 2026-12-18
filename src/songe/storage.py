@@ -136,14 +136,12 @@ OWNED_ENTRIES = frozenset(
         "agent-backups.json",
         "artifact-roots.json",
         "backups",
-        "blobs",
         "calibration.json",
         "cloud-key",
         "config.toml",
         "context-summaries",
         "converter",
         "converter-install.log",
-        "manifests",
         "missing-model",
         "models",
         "probes",
@@ -168,7 +166,15 @@ def owned_entry(name: str) -> bool:
     )
 
 
-def foreign_entries(root: Path) -> list[str]:
+def foreign_entries(root: Path, theirs=()) -> list[str]:
+    """What is not Songe's in its data directory: names it never creates, and
+    folders that are or hold the user's own models (`theirs`: resolved paths
+    of a library or a model the user gave it), whatever they are called."""
     if not root.is_dir():
         return []
-    return sorted(p.name for p in root.iterdir() if not owned_entry(p.name))
+    return sorted(
+        p.name
+        for p in root.iterdir()
+        if not owned_entry(p.name)
+        or any(t == p.resolve() or t.is_relative_to(p.resolve()) for t in theirs)
+    )

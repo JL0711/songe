@@ -750,6 +750,42 @@ def test_purge_keeps_files_songe_did_not_create(tmp_path, monkeypatch):
     assert sorted(p.name for p in root.iterdir()) == ["my-model.gguf"]
 
 
+def test_purge_keeps_the_models_that_are_the_users_whatever_the_folder_is_called(
+    tmp_path, monkeypatch
+):
+    """LM Studio's library in a folder called models, and Ollama's own folder
+    (blobs, manifests), are not Songe's to delete."""
+    from songe import agents, cli, launchd
+    from songe.storage import foreign_entries
+
+    ollama = tmp_path / "ollama-models"
+    for name in ("blobs", "manifests"):
+        (ollama / name).mkdir(parents=True)
+        (ollama / name / "model").write_bytes(b"user weights")
+    assert foreign_entries(ollama) == ["blobs", "manifests"]  # init refuses it
+    root = tmp_path / "AI"
+    library = root / "models"
+    (library / "publisher/model").mkdir(parents=True)
+    (library / "publisher/model/weights.gguf").write_bytes(b"user weights")
+    Store(root)
+    Config(upstream="lmstudio", models_dir=str(library)).save(root)
+    (root / "versions").mkdir()
+    monkeypatch.setattr(launchd, "remove", lambda *a, **k: None)
+    monkeypatch.setattr(agents, "restore", lambda root: [])
+    monkeypatch.setattr(cli.LocalClient, "control", lambda *a, **k: None)
+    assert cli.main(["--data-dir", str(root), "uninstall", "--purge", "--yes"]) == 0
+    assert sorted(p.name for p in root.iterdir()) == ["models"]
+    assert (library / "publisher/model/weights.gguf").read_bytes() == b"user weights"
+    other = tmp_path / "AI-2"
+    Store(other)
+    Config(upstream="ollama", ollama_models_dir=str(other)).save(other)
+    for name in ("blobs", "manifests"):
+        (other / name).mkdir()
+        (other / name / "model").write_bytes(b"user weights")
+    assert cli.main(["--data-dir", str(other), "uninstall", "--purge", "--yes"]) == 0
+    assert sorted(p.name for p in other.iterdir()) == ["blobs", "manifests"]
+
+
 def test_init_refuses_a_directory_with_other_files(tmp_path, capsys):
     from songe import cli
 

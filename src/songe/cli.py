@@ -1208,11 +1208,23 @@ def main(argv=None):
                     # config/data while locked, then close the empty leases.
                     # An agent setting you changed since init is left as it
                     # is; only the backups of the originals stay behind.
-                    from .storage import owned_entry
+                    from .storage import foreign_entries, owned_entry
 
+                    # What the user gave Songe is theirs, whatever the folder
+                    # is called: a model library, a model it was pointed to.
+                    theirs = {
+                        Path(p).resolve()
+                        for p in (
+                            config.models_dir,
+                            config.ollama_models_dir,
+                            *(v["artifact"] for v in versions if not v["adapter"]),
+                        )
+                        if p
+                    }
                     keep = {"serve.lock", "worker.lock", "experience.lock"} | (
                         {"backups", "agent-backups.json"} if conflicts else set()
                     )
+                    keep.update(foreign_entries(root, theirs))
                     # The cloud API key, wherever it is kept.
                     from .cloud.keys import delete as delete_cloud_key
 
@@ -1231,7 +1243,9 @@ def main(argv=None):
 
                 for name in ("serve", "worker", "experience"):
                     (root / f"{name}.lock").unlink(missing_ok=True)
-                kept = foreign_entries(root) or (["backups"] if conflicts else [])
+                kept = foreign_entries(root, theirs) or (
+                    ["backups"] if conflicts else []
+                )
                 if not kept:
                     root.rmdir()
             result("Service removed")
