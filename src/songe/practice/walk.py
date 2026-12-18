@@ -226,10 +226,11 @@ def is_the_step(answer, intended, lesson=""):
     if wanted in ("read", "search"):
         return done == wanted and (alike or not right)
     if is_shell(tool):
-        command = re.sub(r"\s+", " ", first(args, *ALIASES["command"]))
+        written = first(args, *ALIASES["command"])
+        command = re.sub(r"\s+", " ", written)
         want = lead_due(given).removeprefix("./")  # scripts/dbctl is ./scripts/dbctl
         return (
-            is_shell(name) and bool(want) and want in command and not _only_named(command, _command(intended))
+            is_shell(name) and bool(want) and want in command and not _only_named(written, _command(intended))
             and not _other_use({"tool": name, "args": args}, intended, lesson)
         )
     return name.lower() == tool.lower()
@@ -246,7 +247,7 @@ GIT_LOOKS = {"status", "diff", "show", "log"}
 # Programs that never run another one whose name they are given, also as
 # Windows has them, and commands that install or list one.
 NAMING = LOOKS | {"echo", "printf", "which", "type", "command", "chmod", "sed", "git", "where", "where.exe", "findstr", "get-command", "get-content"}
-INSTALLS = re.compile(r"(?:^|[;&|]\s*)(?:sudo )?(?:py(?:thon3?)? -m )?(?:uv )?[\w.-]+ (?:-[^\s;&|]+ )*(?:install|add|i|show|list)\b")
+INSTALLS = re.compile(r"(?:^|[;&|\n]\s*)(?:sudo )?(?:py(?:thon3?)? -m )?(?:uv )?[\w.-]+ (?:-[^\s;&|]+ )*(?:install|add|i|show|list)\b")
 # Marked words that name nothing of a project.
 NOT_NAMES = {"e.g", "i.e", "etc", "vs"}
 # A program's name used as the ordinary word it is ("Make sure to run the
@@ -326,18 +327,26 @@ INSTEAD = (
 )
 
 
+# The lines of a here-document are no commands (`cat > run.sh <<'EOF'` with
+# pytest in them runs none), and a line break outside quotes ends a command as
+# `;` does: the first line of "cd app\npytest -q" is not the whole of it.
+HEREDOC = re.compile(r"(?<!<)(<<-?[ \t]*(['\"]?)(\w+)\2[^\n]*)\n(?:.*?\n)?[ \t]*\3[ \t\r]*(?=\n|\Z)", re.S)
+LINES = re.compile(r"""('[^']*'|"(?:[^"\\]|\\.)*")|(?<![^\s;&|(])#[^\n]*|\\\n|\n""", re.S)
+
+
 def programs(command):
     """(program, subcommand) of each command of a shell line, the subcommand
     only for a family of commands (FAMILIES): ("ruff", "") of "ruff check
     src", ("git", "add") and ("git", "commit") of "git add -A && git commit
     -m x", ("pylint", "") of "python -m pylint src", ("uv", "run") and
     ("pytest", "") of "uv run pytest"."""
-    lexer = shlex.shlex(command or "", posix=True, punctuation_chars=True)
+    command = LINES.sub(lambda m: m[1] or (" ; " if m[0] == "\n" else " "), HEREDOC.sub(r"\1", command or ""))
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
     lexer.whitespace_split = True
     try:
         tokens = list(lexer)
     except ValueError:
-        tokens = (command or "").split()
+        tokens = command.split()
     parts, out = [[]], []
     for token in tokens:  # a separator inside quotes ("a | b" in a message) is no separator
         if token in ("&&", "||", ";", "|", "&"):
@@ -544,7 +553,7 @@ def _other_use(step, due, lesson):
     alembic"), any call of it is what it asks for. Of a family of commands
     the second word is compared anyway."""
     for program in {_base(program) for program, sub in programs(_command(due)) if not sub}:
-        called = rf"(?<![\w-]){re.escape(program)}((?:\s+[a-z][\w:-]*(?!\S))*)"
+        called = rf"(?<![\w-]){re.escape(program)}((?:[ \t]+[a-z][\w:-]*(?!\S))*)"
         right, mine = ([words.split() for words in re.findall(called, _command(one).lower())] for one in (due, step))
         wanted = right[0] if right else []
         while wanted and " ".join([program, *wanted]) not in lesson.lower():

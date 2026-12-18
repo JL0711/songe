@@ -27,6 +27,7 @@ from songe.practice.walk import (
     is_the_step,
     make,
     off_its_lesson,
+    programs,
     to_lesson_step,
     walk,
     way,
@@ -688,8 +689,10 @@ def test_a_command_that_keeps_what_it_prints_is_what_its_program_does(command, d
 
 
 @pytest.mark.parametrize("lesson,due,same,other", [
-    (RUFF, "ruff check src", ("bash -c 'ruff check .'", ".venv/bin/ruff check .", "pip install ruff && ruff check ."),
-     ("which ruff", "where ruff", "cat ruff.toml", "pip install ruff", "py -m pip install ruff", "uv add --dev ruff", "echo 'Using ruff check'")),
+    (RUFF, "ruff check src", ("bash -c 'ruff check .'", ".venv/bin/ruff check .", "pip install ruff && ruff check .",
+                              "cd /w/shop\nruff check .", "ls\nruff check .", "pip install ruff\nruff check ."),
+     ("which ruff", "where ruff", "cat ruff.toml", "pip install ruff", "py -m pip install ruff", "uv add --dev ruff", "echo 'Using ruff check'",
+      "cd /w/shop\nwhich ruff", "cd /w/shop\npip install ruff", "cat > lint.sh <<'EOF'\nruff check .\nEOF", "git commit -m 'Add ruff check\n\nto CI'")),
     ("Use ./scripts/dbctl, never alembic.", "./scripts/dbctl history", ("cd /w/shop && bash scripts/dbctl version",),
      ("cat scripts/dbctl", "git add scripts/dbctl", "chmod +x ./scripts/dbctl")),
     ("Pin the version of what you install.", "pip install httpx==0.27", ("uv pip install httpx==0.27",), ("pip list", "echo 'pip install httpx'")),
@@ -701,6 +704,16 @@ def test_a_command_that_only_names_the_program_or_the_file_is_not_the_step(lesso
     for command in (due, *same, *other):
         at = is_the_step(call("run_command", command=command), step("run_command", command=due), lesson)
         assert at is (command not in other), command
+
+
+def test_a_line_break_ends_a_command_as_a_semicolon_does():
+    """The teacher's `cd /w/shop` and `pytest -q` on two lines were one `cd`
+    command, and not the step; the lines of a here-document, and of a quoted
+    message, are no commands."""
+    assert programs("cd /w/shop\npytest -q") == programs("cd /w/shop; pytest -q") == [("pytest", "")]
+    assert programs("# tests\nls\npytest -q \\\n  tests/") == [("ls", ""), ("pytest", "")]
+    assert programs("cat > run.sh <<'EOF'\npytest -q\nEOF\nls") == [("cat", ""), ("ls", "")]
+    assert programs("git commit -m 'fix\n\nrun pytest'") == [("git", "commit")]
 
 
 def test_a_file_put_where_the_lesson_says_is_the_step_whatever_its_name():
