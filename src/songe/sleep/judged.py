@@ -475,7 +475,10 @@ def asked_up_front(store, steps, before, after):
 
     if store is None or not batched(store):
         return {}
-    steps = [s for s in steps if not identical(before[s["id"]], after[s["id"]])]
+    # Not the moments outcome() ties without a verdict (the same action, or an
+    # answer cut before its action was whole): that would be paid for in vain.
+    steps = [s for s in steps if not identical(before[s["id"]], after[s["id"]])
+             and not before[s["id"]].get("cut") and not after[s["id"]].get("cut")]
     first = [(s, i % 2) for i, s in enumerate(steps)]
     order = first + [(s, 1 - side) for s, side in first]
     calls, size = [], BATCH_CHARS

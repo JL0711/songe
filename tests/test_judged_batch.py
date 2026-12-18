@@ -235,6 +235,21 @@ def test_identical_answers_are_not_asked(store, agent):
     assert rows[1]["outcome"] == "tie" and rows[1]["by"] == "same"
 
 
+def test_a_moment_with_an_answer_cut_short_is_not_asked(store, agent):
+    """A moment whose answer was cut before its action was whole is a tie
+    without a verdict (outcome); the cloud was asked about it, and paid, for
+    nothing."""
+    turn_on(store)
+    agent.prompts.clear()
+    steps, before, after = moments(4)
+    before["m1"] = before["m1"] | {"cut": True}
+    after["m2"] = after["m2"] | {"cut": True}
+    rows = judge(store, steps, before, after)
+    assert agent.prompts[0].count("### Item ") == 4  # m0 and m3, two answers each
+    assert [r["outcome"] for r in rows] == ["win", "tie", "tie", "win"]
+    assert [r["by"] for r in rows if r["outcome"] == "tie"] == ["unclear"] * 2
+
+
 def test_with_cloud_learning_off_nothing_is_sent(store, agent):
     steps, before, after = moments(3)
     rows = judge(store, steps, before, after)
