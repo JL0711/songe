@@ -811,6 +811,54 @@ def test_a_checkpoint_saved_from_paged_memory_that_is_not_shared_starts_over(
         )
 
 
+@pytest.mark.parametrize("saved_by", ["8-bit", "adamw"])
+def test_a_checkpoint_of_the_other_kind_of_optimizer_starts_over(
+    backend, step, tmp_path, writable_file_fsync, saved_by
+):
+    """A slice loads the base in 4-bit (the 8-bit optimizer: state1, state2) or
+    in bf16 (AdamW: exp_avg, exp_avg_sq) by the memory free when it starts, and
+    the next one may choose the other. Its first step was a KeyError."""
+    from songe.backends import Interrupted
+
+    backend.config.learning_rate = 0.01
+    work = tmp_path / "work"
+    work.mkdir()
+    pool = [step | {"id": "experience"}, step | {"id": "second"}]
+
+    def interrupted(iteration, budget, live=None):
+        if iteration == 1:
+            raise Interrupted("activity")
+
+    with pytest.raises(Interrupted):
+        backend.train(pool, [], work, interrupted)
+    import json
+
+    saved = json.loads((work / "checkpoint.json").read_text(encoding="utf-8"))
+    directory = work / saved["directory"]
+    clone = TorchBackend(backend.config)
+    if saved_by == "8-bit":
+        states = torch.load(directory / "optimizer.pt", weights_only=True)
+        for values in states["optimizer"]["state"].values():
+            values["state1"], values["state2"] = (
+                values.pop("exp_avg"),
+                values.pop("exp_avg_sq"),
+            )
+        torch.save(states, directory / "optimizer.pt")
+    else:
+        made = clone.optimizer
+
+        def eight_bit(schedule):
+            optimizer = made(schedule)
+            optimizer.is_paged = False  # as bitsandbytes' AdamW8bit says
+            return optimizer
+
+        clone.optimizer = eight_bit
+    units = []
+    result = clone.train(pool, [], work, lambda i, *_: units.append(i))
+    assert units == [1, 2] and result["iterations"] == 2 and clone._updates == 2
+    assert not directory.exists()
+
+
 def test_full_sleep_worker_on_cpu_with_random_hf_model(tmp_path, monkeypatch):
     from songe.log import Store
     from songe.sleep import worker

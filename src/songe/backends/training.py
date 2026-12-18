@@ -127,7 +127,7 @@ def train(backend, pool, anchors, work, progress):
     if meta:
         generation = work / meta["directory"]
         if is_torch:
-            from .torch import repage, unshared_states
+            from .torch import other_states, repage, unshared_states
 
             state = backend.torch.load(
                 generation / "optimizer.pt",
@@ -137,7 +137,7 @@ def train(backend, pool, anchors, work, progress):
                 weights_only=True,
             )
             optimizer.load_state_dict(state["optimizer"])
-            if unshared_states(optimizer):
+            if unshared_states(optimizer) or other_states(optimizer):
                 # The same plan again, from its first step.
                 meta, iteration, cursor = None, 0, 0
                 optimizer = backend.optimizer(schedule)

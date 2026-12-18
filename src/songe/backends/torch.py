@@ -233,6 +233,16 @@ def unshared_states(optimizer):
     )
 
 
+def other_states(optimizer):
+    """Whether a loaded checkpoint's states are those of the other kind of
+    optimizer: AdamW's (exp_avg) in the 8-bit one, the 8-bit one's (state1) in
+    AdamW. A slice loads the base in 4-bit or in bf16 by the memory free when
+    it starts, and the next may choose the other; its first step would raise
+    a KeyError."""
+    other = "exp_avg" if hasattr(optimizer, "is_paged") else "state1"
+    return any(other in values for values in optimizer.state.values())
+
+
 def needs_4bit(parameter_count, available_bytes, memory_fraction, model_config=None):
     if available_bytes <= 0 or not 0 < memory_fraction <= 1:
         raise ValueError(
