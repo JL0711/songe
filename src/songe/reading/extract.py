@@ -13,8 +13,8 @@ import re
 
 from ..redact import redact_secrets
 from . import prompts as P
+from .rules import EDITS, voiced
 from .rules import extract as rule_signals
-from .rules import voiced
 from .views import (
     call_line,
     events,
@@ -181,7 +181,7 @@ class Session:
         edits = [
             it["step"]
             for it in acts
-            if any(c.get("name") in ("edit", "write") for c in it.get("tool_calls", []))
+            if any((c.get("name") or "").lower() in EDITS for c in it.get("tool_calls", []))
         ]
         if type_ == "outcome":
             return sorted(allowed - set(steps))[:3] or list(steps)

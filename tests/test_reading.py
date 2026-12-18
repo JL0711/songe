@@ -3873,6 +3873,27 @@ def test_case_insensitive_tool_names_in_rules_and_views():
     assert views.call_line({"name": "Edit", "arguments": '{"path": "auth.py", "newString": "ok = True"}'}) == "Edit auth.py: ok = True"
 
 
+def test_the_fallback_responsible_step_finds_capitalized_edit_tools():
+    """Some agents name their tools Edit and Write: when the model names no
+    valid step, the edit before the failed check is the one it falls back to."""
+    from types import SimpleNamespace
+
+    from songe.reading.extract import Session
+
+    def items(tool):
+        return [
+            {"kind": "user", "content": "make the tests pass"},
+            {"kind": "action", "step": 1, "text": "", "tool_calls": [{"id": "a", "name": tool, "arguments": "{}"}]},
+            {"kind": "tool_result", "call": "a", "step": 1, "tool": tool, "content": "ok"},
+            {"kind": "action", "step": 2, "text": "", "tool_calls": [{"id": "b", "name": "Bash", "arguments": "{}"}]},
+            {"kind": "tool_result", "call": "b", "step": 2, "tool": "Bash", "content": "1 failed"},
+        ]
+
+    for tool in ("edit", "Edit", "write", "Write", "MultiEdit", "apply_patch", "patch"):
+        reading = SimpleNamespace(items=items(tool))
+        assert Session.fallback(reading, "tool_error", 4, [], {1, 2}) == [1]
+
+
 def test_opencode_background_result_notifications_are_not_user_feedback():
     """OpenCode sends finished background work as a user-role message whose
     system prompt says these are harness input, not the user speaking
