@@ -512,7 +512,7 @@ class Scheduler:
         self.config, self.store, self.upstream = config, store, upstream
         self.platform = platform or current()
         self.root = store.root
-        self.unload_retry_at, self.unloads_in_vain = 0.0, 0
+        self.unload_retry_at, self.unloads_in_vain, self.unload_tried_at = 0.0, 0, 0.0
         # {model: the wait} of a night that has trained and only waits for the
         # memory its last steps need (memory_short).
         self.finish_waits = {}
@@ -799,7 +799,9 @@ class Scheduler:
                 store.set("calibration", asked)
                 self.last_fit = None
                 return "Measuring memory for longer conversations"
-        if owned and not retrying and time.monotonic() >= self.unload_retry_at:
+        # A press (training_wait) asks again soon after a try in vain; tick says
+        # by `retrying` whether the wait it has is over.
+        if owned and not retrying and time.monotonic() >= self.unload_retry_for(True):
             # The idle/in-flight checks, parking journal, fresh snapshot and
             # restore-on-failure in tick still apply. Never invent free VRAM.
             return None
@@ -1003,7 +1005,16 @@ class Scheduler:
         minutes, 253 times in a day."""
         self.unloads_in_vain += 1
         wait = retry_wait(1 if requested else self.unloads_in_vain)
-        self.unload_retry_at = time.monotonic() + min(wait, UNLOAD_WAIT_MAX)
+        self.unload_tried_at = time.monotonic()
+        self.unload_retry_at = self.unload_tried_at + min(wait, UNLOAD_WAIT_MAX)
+
+    def unload_retry_for(self, requested):
+        """When the served model may be put away again. A pressed Dream asks
+        again five minutes after a try in vain, not after the longer wait that
+        automatic tries earned."""
+        if requested:
+            return min(self.unload_retry_at, self.unload_tried_at + retry_wait(1))
+        return self.unload_retry_at
 
     async def finish(self):
         await self.process.wait()
@@ -1388,7 +1399,7 @@ class Scheduler:
                         self.store,
                         before,
                         reclaimable,
-                        retrying=time.monotonic() < self.unload_retry_at,
+                        retrying=time.monotonic() < self.unload_retry_for(requested),
                     )
                     if wait:
                         self.reason = wait

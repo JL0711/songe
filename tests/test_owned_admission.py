@@ -123,6 +123,37 @@ async def test_a_model_put_away_for_nothing_is_put_away_less_often(admission, st
     assert a.scheduler.unloads_in_vain == 0
 
 
+async def test_a_pressed_dream_asks_again_five_minutes_after_a_try_in_vain(
+    admission, store, monkeypatch
+):
+    """A game kept the card for hours and the model was put away for nothing
+    five times (waits of 5 to 60 minutes). The game quit and Dream was pressed:
+    it was told to wait for the end of the hour (training_wait), or waited for
+    it armed (tick) and ended with a note that the card was too full."""
+    a = admission
+    a.state.released, clock = False, SimpleNamespace(now=schedule.time.monotonic() + 86400)
+    monkeypatch.setattr(schedule.time, "monotonic", lambda: clock.now)
+    for _ in range(5):
+        store.set("requested_sleep", False)
+        a.state.parked = False
+        await a.scheduler.tick()
+        tried = clock.now
+        clock.now = a.scheduler.unload_retry_at + 1
+    assert abs(a.scheduler.unload_retry_at - tried - 3600) < 1e-3  # floats this large are not exact
+    config, saved = a.scheduler.config, a.scheduler.store
+    clock.now = tried + 60
+    assert a.scheduler.memory_wait(config, saved, a.busy, 6 * GB)  # a press: not yet
+    clock.now = tried + 6 * 60
+    assert a.scheduler.memory_wait(config, saved, a.busy, 6 * GB) is None  # a press: ask again
+    assert a.scheduler.memory_wait(config, saved, a.busy, 6 * GB, retrying=True)  # automatic: later
+    a.state.released, a.state.parked = True, False
+    store.set("requested_sleep", True)
+    await a.scheduler.tick()
+    a.spawn.assert_awaited_once()
+    await a.scheduler.guard_task
+    a.scheduler.worker_err.close()
+
+
 async def test_an_external_server_is_not_parked_to_discover_its_memory(admission):
     a = admission
     a.state.owned = False
