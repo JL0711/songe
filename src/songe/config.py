@@ -331,6 +331,15 @@ class Config:
             or not 0 < self.beta < 1
         ):
             raise ValueError("Invalid distillation objective")
+        if (
+            isinstance(self.vocab_clip, bool)
+            or not isinstance(self.vocab_clip, (int, float))
+            or not abs(self.vocab_clip) < 3e38  # not NaN or infinite; fits the float32 loss
+        ):
+            # A string or NaN failed only at the first training step, after the
+            # whole Dream had been prepared; infinity is written back as
+            # "Infinity", which no TOML reader takes.
+            raise ValueError("vocab_clip must be a number below 3e38 (0 or less: no clip)")
         if not 0 < self.memory_fraction <= 1:
             raise ValueError("memory_fraction must be in (0, 1]")
         if not 0 < self.gate_confidence < 1 or self.repetition_ngram < 1:
