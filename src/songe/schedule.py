@@ -13,7 +13,7 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 from . import NAME
-from .config import training_fingerprint
+from .config import config_stamp, reload_training, training_fingerprint
 from .memory import (
     MEMORY_EXIT,
     GuardPolicy,
@@ -538,6 +538,23 @@ class Scheduler:
         self.exporting = False
         self.last_probe = None
         self.idle_threshold_seconds = self.idle_wait()
+        self.config_stamp = None  # the first tick compares the file with what was loaded
+
+    def reload_training_settings(self):
+        """An edit of config.toml's training settings (config.LIVE_TRAINING_KEYS)
+        while the service runs: a Dream's worker reads the file afresh, so a
+        service that kept the old values threw away every night trained after
+        the edit (accept, collect_work) until it was restarted."""
+        stamp = config_stamp(self.root)
+        if stamp == self.config_stamp:
+            return
+        self.config_stamp = stamp
+        configs = [self.config]
+        installation = getattr(self, "installation_config", None)
+        if installation is not None and installation is not self.config:
+            configs.append(installation)
+        if changed := reload_training(self.root, *configs):
+            logger.info("training_settings_reloaded %s", ", ".join(changed))
 
     @property
     def pressure_history(self):
@@ -4136,6 +4153,7 @@ class ModelScheduler(Scheduler):
     async def tick(self):
         from .models import registry
 
+        self.reload_training_settings()
         if self.returning:
             return  # A version is being rebuilt; no other work beside it.
         await self.sync_served_contexts()

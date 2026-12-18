@@ -467,3 +467,43 @@ def training_fingerprint(config):
     from .steps import digest
 
     return digest({k: getattr(config, k) for k in TRAINING_KEYS})
+
+
+# The training settings a running service takes from config.toml again, without
+# a restart. Every Dream's worker reads the file afresh, while the service kept
+# what the file said when it started: after an edit it disagreed with each night
+# trained from then on (training_fingerprint) and threw it away. What binds the
+# service to a model, a server or a mode, and the measured per-model sizes, are
+# read at start only.
+LIVE_TRAINING_KEYS = (
+    "rank", "lora_scale", "learning_rate", "loss", "vocab_clip", "beta",
+    "teacher_top_k", "hindsight_tokens", "teacher_chunk", "anchor_fraction",
+    "replay_fraction", "passes", "min_heldout", "min_drift",
+    "general_drift_limit", "gate_confidence", "repetition_ngram",
+    "wake_scales", "force_cpu_training",
+)
+
+
+def config_stamp(root=None):
+    """Changes whenever config.toml is written (atomic_write replaces the
+    file, so its inode changes even within one timestamp); None without it."""
+    try:
+        seen = (data_dir(root) / "config.toml").stat()
+    except OSError:
+        return None
+    return seen.st_mtime_ns, seen.st_size, seen.st_ino
+
+
+def reload_training(root, *configs):
+    """Copy what config.toml now says about LIVE_TRAINING_KEYS into these
+    configs; the keys that changed. A file that cannot be read or fails
+    validation (half written) leaves them as they are."""
+    try:
+        fresh = Config.load(root)
+    except (OSError, ValueError, TypeError):
+        return []
+    changed = [k for k in LIVE_TRAINING_KEYS if getattr(configs[0], k) != getattr(fresh, k)]
+    for config in configs:
+        for key in changed:
+            setattr(config, key, deepcopy(getattr(fresh, key)))
+    return changed
