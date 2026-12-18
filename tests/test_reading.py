@@ -1487,6 +1487,65 @@ async def test_idle_reading_uses_the_learners_own_loaded_model(config, store, mo
     assert practice.counts(learner)["written"] == per
 
 
+def two_loaded_models(config, store, monkeypatch):
+    """Two enabled models, both loaded, each with the same two unread
+    conversations to read and practise. Calibrated, so a model with enough
+    kept practice (Scheduler.enough) is one tick would train."""
+    config.learning = "dreams"
+    registry.migrate(config, store)
+    registry.observe(config, store, "learner")
+    registry.observe(config, store, "other")
+    registry.set_learning(store, "learner", "all")
+    registry.set_learning(store, "other", "all")
+    # Calibrated per model (register saves calibration_available=False): only
+    # then does next_model gate on enough kept practice, not on measuring.
+    # Every entry, including the legacy base model migrate registers.
+    for row in registry.entries(store):
+        measured = registry.model_config(config, store, row["id"])
+        measured.calibration_available = True
+        registry.save_config(measured, store)
+    record_session(store)
+    record_session(store, ask="fix the other failing test")
+    return scheduler_for(config, store, monkeypatch, loaded=["learner", "other"])
+
+
+async def test_idle_practice_yields_to_a_ready_model_before_preparing_the_next(
+    config, store, monkeypatch
+):
+    """Live: the first model finished its practice and was ready to train,
+    yet the idle pass went on to write hours of practice for the second
+    model first, starving the first model's Deep Dream all night."""
+    from songe.practice import store as practice
+
+    scheduler, asked = two_loaded_models(config, store, monkeypatch)
+    await scheduler.read_sessions(practice=True)
+    assert practice.counts(store.scoped("learner"))["written"] > 0
+    assert practice.counts(store.scoped("other"))["written"] == 0
+    assert {model for model, _ in asked} == {"learner"}
+    assert scheduler.active_model is None
+    # Training can start for it at once, when tick next chooses.
+    assert await scheduler.next_model() == "learner"
+
+
+async def test_idle_practice_goes_on_to_the_next_model_when_none_is_ready(
+    config, store, monkeypatch
+):
+    """No premature yield: a model whose kept practice is not yet enough to
+    train does not stop the pass; the next model still gets its practice."""
+    from songe.practice import store as practice
+
+    scheduler, asked = two_loaded_models(config, store, monkeypatch)
+
+    async def not_enough():
+        return False
+
+    scheduler.enough = not_enough
+    await scheduler.read_sessions(practice=True)
+    assert practice.counts(store.scoped("learner"))["written"] > 0
+    assert practice.counts(store.scoped("other"))["written"] > 0
+    assert {model for model, _ in asked} == {"learner", "other"}
+
+
 async def test_a_deep_dreams_reading_writes_the_notes_before_practice(config, store, monkeypatch):
     """Only a Quick Dream wrote the prompt lessons. A Deep Dream that read
     conversations no Quick Dream had read (pressed early, or a backlog) wrote
@@ -3645,3 +3704,194 @@ async def test_an_unreadable_conversation_is_not_read_again_until_something_chan
     record_session(store, ask="and a third one")
     await scheduler.read_sessions()
     assert reading.pending(learner) == []
+
+
+def test_multi_compaction_chain_links_all_segments_and_skips_summaries_as_user_feedback(store):
+    from songe import lessons
+    from songe.reading import timeline
+    from songe.reading.rules import (
+        CLAUDE_COMPACT_PREFIX,
+        CLAUDE_COMPACT_TASK,
+        CLAUDE_SUMMARY,
+    )
+
+    sys_msg = {"role": "system", "content": "You are a helpful coding agent."}
+    u1 = {"role": "user", "content": "Fix the login timeout bug in auth.py."}
+    a1 = {"role": "assistant", "content": "Checking auth.py timeout handling."}
+    seg1 = [sys_msg, u1]
+    store.record("/v1/chat/completions", {"messages": seg1}, reply(a1))
+
+    compact_prompt = {
+        "role": "user",
+        "content": f"{CLAUDE_COMPACT_PREFIX}\n{CLAUDE_COMPACT_TASK} in detail.",
+    }
+    summary1_body = "1. Primary Request: Fix login timeout bug in auth.py. 2. Completed: Inspected auth.py."
+    store.record(
+        "/v1/chat/completions",
+        {"messages": seg1 + [a1, compact_prompt]},
+        reply({"role": "assistant", "content": f"<analysis>internal notes</analysis>\n<summary>{summary1_body}</summary>"}),
+    )
+
+    cont1_summary = {
+        "role": "user",
+        "content": f"<system-reminder>hook context</system-reminder>\n{CLAUDE_SUMMARY} that ran out of context.\n\n{summary1_body}",
+    }
+    a2 = {"role": "assistant", "content": "Continuing timeout fix in auth.py."}
+    u2 = {"role": "user", "content": "Also add a regression test for 30s timeouts."}
+    a3 = {"role": "assistant", "content": "Added regression test for 30s timeouts."}
+    store.record("/v1/chat/completions", {"messages": [sys_msg, cont1_summary]}, reply(a2))
+    store.record("/v1/chat/completions", {"messages": [sys_msg, cont1_summary, a2, u2]}, reply(a3))
+
+    summary2_body = "1. Primary Request: Fix login timeout bug and add 30s timeout test. 2. Completed: Added test."
+    store.record(
+        "/v1/chat/completions",
+        {"messages": [sys_msg, cont1_summary, a2, u2, a3, compact_prompt]},
+        reply({"role": "assistant", "content": f"<analysis>second pass</analysis>\n<summary>{summary2_body}</summary>"}),
+    )
+
+    cont2_summary = {
+        "role": "user",
+        "content": f"{CLAUDE_SUMMARY} that ran out of context.\n\n{summary2_body}",
+    }
+    u3 = {"role": "user", "content": "Always run pytest before committing."}
+    a4 = {"role": "assistant", "content": "Running pytest now."}
+    store.record("/v1/chat/completions", {"messages": [sys_msg, cont2_summary, u3]}, reply(a4))
+
+    store.reconstruct()
+    with store.connect() as db:
+        found = timeline.sessions(db)
+        assert len(found) == 1
+        (root, ids) = next(iter(found.items()))
+        assert len(ids) == 6
+        items = timeline.build(timeline.load(db, ids))
+        first_req = lessons.first_request(store, db, root, ids)
+
+    user_items = [i["content"] for i in items if i["kind"] == "user"]
+    checkpoints = [i["content"] for i in items if i["kind"] == "checkpoint"]
+    assert user_items == [
+        "Fix the login timeout bug in auth.py.",
+        "Also add a regression test for 30s timeouts.",
+        "Always run pytest before committing.",
+    ]
+    # The compaction requests stay in the timeline as checkpoints, as
+    # before (#391): linking must not move them. The continuations'
+    # summaries are checkpoints too, and none of them is a user item.
+    assert CLAUDE_COMPACT_TASK not in timeline.COMPACT
+    assert any(summary1_body in c for c in checkpoints)
+    assert any(summary2_body in c for c in checkpoints)
+    assert first_req == "Fix the login timeout bug in auth.py."
+
+def test_case_insensitive_tool_names_in_rules_and_views():
+    from songe.reading import rules, views
+
+    assert rules.classify("Bash", "5 passed in 0.2s", {"arguments": '{"command": "pytest"}'}) == (
+        "success",
+        "5 passed",
+    )
+    items = [
+        {"kind": "user", "content": "Fix auth bug."},
+        {
+            "kind": "action",
+            "step": 1,
+            "exchange": 1,
+            "text": "",
+            "tool_calls": [{"id": "c1", "name": "Edit", "arguments": '{"path": "auth.py", "newString": "ok = True"}'}],
+        },
+        {"kind": "tool_result", "call": "c1", "step": 1, "tool": "Edit", "content": "ok"},
+        {
+            "kind": "action",
+            "step": 2,
+            "exchange": 2,
+            "text": "",
+            "tool_calls": [{"id": "c2", "name": "Bash", "arguments": '{"command": "pytest"}'}],
+        },
+        {"kind": "tool_result", "call": "c2", "step": 2, "tool": "Bash", "content": "1 failed\nExit code: 1"},
+        {
+            "kind": "action",
+            "step": 3,
+            "exchange": 3,
+            "text": "",
+            "tool_calls": [{"id": "c3", "name": "Bash", "arguments": '{"command": "pytest"}'}],
+        },
+        {"kind": "tool_result", "call": "c3", "step": 3, "tool": "Bash", "content": "3 passed in 0.1s"},
+        {
+            "kind": "action",
+            "step": 4,
+            "exchange": 4,
+            "text": "",
+            "tool_calls": [{"id": "c4", "name": "Bash", "arguments": '{"command": "./deploy.sh"}'}],
+        },
+        {"kind": "tool_result", "call": "c4", "step": 4, "tool": "Bash", "content": "deployed"},
+    ]
+    found = rules.extract(items)
+    assert [s["type"] for s in found] == ["failed_result", "success"]
+    assert found[1]["confirmed"] is True
+    evs = views.events(items, found)
+    review_ev = next(e for e in evs if e["kind"] == "review")
+    assert review_ev["commands"] is True
+    assert views.call_line({"name": "Edit", "arguments": '{"path": "auth.py", "newString": "ok = True"}'}) == "Edit auth.py: ok = True"
+
+
+def test_opencode_background_result_notifications_are_not_user_feedback():
+    """OpenCode sends finished background work as a user-role message whose
+    system prompt says these are harness input, not the user speaking
+    ("You are an AI agent running in OpenCode, a coding agent harness...
+    Background work is reported as harness input: user-role messages
+    containing <background-result> XML."). Fixture sanitized from a real
+    recorded OpenCode session: kind/id/state/command attributes, a
+    multiline body, no personal paths."""
+    import asyncio
+
+    from songe.reading.extract import read_session
+
+    background = (
+        '<background-result kind="shell" id="sh_2405cad7e001m6iOr35iFvfAU5" '
+        'state="completed" command="pytest -q">\n3 passed in 0.42s\n\n</background-result>'
+    )
+
+    class RecorderModel:
+        def __init__(self):
+            self.calls = []
+
+        async def ask(self, prompt, schema, kind):
+            self.calls.append((kind, prompt))
+            if kind == "classify":
+                return {
+                    "parts": [
+                        {
+                            "says_something_is_wrong": False,
+                            "kind": "feedback",
+                            "type": "approval",
+                            "text": "Thanks, that looks fine.",
+                        }
+                    ]
+                }
+            if kind == "turn":
+                return {"standing": "no", "kind": "task", "wish": ""}
+            return {}
+
+    def items(message):
+        return [
+            {"kind": "user", "content": "Run the tests."},
+            {"kind": "action", "step": 1, "exchange": 1, "text": "Running tests.", "tool_calls": []},
+            {"kind": "user", "content": message},
+            {"kind": "action", "step": 2, "exchange": 2, "text": "Done.", "tool_calls": []},
+        ]
+
+    # The whole user message is the harness notification: not classified.
+    model = RecorderModel()
+    found = asyncio.run(read_session("s-opencode-background", items(background), [], model))
+    assert model.calls == []
+    assert found == []
+
+    # The user's own words alongside the tag are still classified, with the
+    # notification stripped from what the model is shown.
+    model = RecorderModel()
+    message = f"{background}\nThanks, that looks fine."
+    found = asyncio.run(read_session("s-opencode-background", items(message), [], model))
+    classify = [prompt for kind, prompt in model.calls if kind == "classify"]
+    assert len(classify) == 1
+    assert "Thanks, that looks fine." in classify[0]
+    assert "background-result" not in classify[0]
+    assert "3 passed" not in classify[0]
+    assert [(s["type"], s["text"]) for s in found] == [("approval", "Thanks, that looks fine.")]
