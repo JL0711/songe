@@ -307,6 +307,32 @@ def test_a_trained_night_that_waits_for_memory_holds_no_reading(
     assert scheduler.deep_underway() is True
 
 
+async def test_a_cancelled_night_no_longer_waits_for_memory(config, store, monkeypatch):
+    """After a Cancel, a press said "has trained and is waiting for memory to
+    finish" about a Dream that had not trained."""
+    from songe.config import training_fingerprint
+    from songe.models import registry
+    from songe.schedule import base_fingerprint
+
+    registry.migrate(config, store)
+    registry.observe(config, store, "learner")
+    scheduler, _ = dream_scheduler(config, store, monkeypatch)
+    scheduler.process = None
+    scheduler.select("learner")
+    learner = store.scoped("learner")
+    learner.night(None, status="interrupted", phase="check", record={
+        "expected": learner.get("current"),
+        "configuration": training_fingerprint(scheduler.config),
+        "generation": learner.get("candidate_generation"),
+        "base_fingerprint": base_fingerprint(scheduler.config),
+        "environment": learner.get("environment_fingerprint"),
+    })
+    scheduler.memory_short("Waiting for memory: the last steps of a trained Dream do not fit")
+    assert list(scheduler.finish_waits) == ["learner"]
+    assert await scheduler.cancel("learner") == 1
+    assert not scheduler.finish_waits
+
+
 # ---- Where a lesson comes from ----
 
 def test_a_lesson_says_where_it_comes_from(config, store):

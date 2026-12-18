@@ -2429,6 +2429,7 @@ class ModelScheduler(Scheduler):
             learner.set("memory_wait", None)  # a cancelled Dream waits for nothing
             learner.set("dream_memory_waits", None)
             learner.set("memory_hold", None)
+            self.finish_waits.pop(model, None)  # its night is gone with what it waited for
             self.cancel_stopped = stopped
             self.cancel_requested = requested
             return discarded
