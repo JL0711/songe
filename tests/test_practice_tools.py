@@ -1118,3 +1118,19 @@ def test_a_student_that_only_looks_around_is_not_followed_for_ever(store):
     assert row["drop"] == "changes" and row["why"]["changes"] == "not both at the step"
     assert "own_steps" not in row["walk"] and "step_context" not in row
     assert len([1 for messages, _ in writer.replied if "Not part of" not in str(messages[-1].get("content"))]) == 4
+
+
+@pytest.mark.parametrize("due", ["cd /w/shop && pytest -q", "cd /w/shop; pytest -q", "cd /w/shop\npytest -q"])
+def test_a_cd_before_the_step_due_is_not_the_step(due):
+    """The writer's `cd /w/shop` before `pytest -q`, with a semicolon or on a
+    line of its own: the step due is the tests, not the `cd` (which any
+    `cdk deploy` has in it)."""
+    intended = {"tool": "bash", "args": {"command": due}}
+
+    def said(command):
+        return {"tool_calls": [{"name": "bash", "arguments": {"command": command}}]}
+
+    assert is_the_step(said("pytest -q"), intended)
+    assert is_the_step(said("cd /w/shop && pytest -q"), intended)
+    assert not is_the_step(said("cdk deploy"), intended)
+    assert not is_the_step(said("ls"), intended)

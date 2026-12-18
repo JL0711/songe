@@ -101,7 +101,7 @@ def first(args, *names):
 def lead(command):
     """The part of a command that says which step it is: "git commit" of
     "cd x && git add -A && git commit -m ...", "pytest" of "pytest -q"."""
-    command = re.sub(r"^\s*cd \S+\s*&&\s*", "", command or "")
+    command = re.sub(r"^\s*cd \S+?\s*(?:&&|;|\n)\s*(?=\S)", "", command or "")
     try:
         words = shlex.split(command)
     except ValueError:
@@ -112,7 +112,7 @@ def lead(command):
 
 
 # What stages or looks before a commit, in one line with it.
-STAGING = re.compile(r"^\s*(?:cd \S+\s*&&\s*)?(?:git (?:add|status|diff)\b[^&;|\n]*(?:&&|;|\n)\s*)+(?=git commit\b)")
+STAGING = re.compile(r"^\s*(?:cd \S+?\s*(?:&&|;|\n)\s*)?(?:git (?:add|status|diff)\b[^&;|\n]*(?:&&|;|\n)\s*)+(?=git commit\b)")
 
 
 def lead_due(given):
