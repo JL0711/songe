@@ -353,6 +353,40 @@ def test_the_copy_an_accepted_update_was_checked_from_is_not_kept(volumes):
     assert going_on.is_dir()
 
 
+def test_a_moved_data_folder_keeps_the_adapters_its_versions_name(volumes):
+    """The versions name their adapters by full path. Where the data folder was
+    moved none is found under it, and the cleanup removed the work folder with
+    the adapter of the version in use."""
+    from songe.sleep.cleanup import collect_work
+
+    _, _, _, store, config = volumes
+    old = store.root.parent / "before-the-move" / store.root.name
+    night = store.night(None, status="accepted", record={})
+    work = store.root / f"versions/night-{night}"
+    (work / "adapter").mkdir(parents=True)
+    (work / "adapter/weights").write_text("learned", encoding="utf-8")
+    write_json(
+        work / "songe_work.json",
+        {"night": night, "installation_id": store.get("installation_id")},
+    )
+    adapter = old / f"versions/night-{night}/adapter"
+    store.add_version(
+        {
+            "id": f"night-{night}",
+            "night": night,
+            "created": night,
+            "identifier": f"songe/test-{night}",
+            "artifact": str(old / f"versions/night-{night}/artifact"),
+            "adapter": str(adapter),
+            "training_adapter": str(adapter),
+            "kind": "mlx-fused",
+        }
+    )
+    store.swap(f"night-{night}", None)
+    collect_work(store, config)
+    assert (work / "adapter/weights").read_text(encoding="utf-8") == "learned"
+
+
 def test_init_explicit_model_never_converts_or_calibrates(volumes, monkeypatch):
     from songe import agents, cli, models, platform
     from songe.backends import install

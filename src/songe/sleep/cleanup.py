@@ -24,6 +24,13 @@ def collect_work(store, config, protected=()):
     with store.connect() as db:
         for row in db.execute("SELECT artifact,adapter,training_adapter FROM versions"):
             retained.update(Path(p).resolve() for p in row if p)
+        # A version names its adapter by full path. Where the data folder was
+        # moved, or is spelled another way, none of them is found under it, yet
+        # the night is still that version's and its adapter is nowhere else.
+        learned = {
+            r[0]
+            for r in db.execute("SELECT night FROM versions WHERE adapter IS NOT NULL")
+        }
     accepted = {n["id"] for n in store.nights() if n["status"] == "accepted"}
     terminal = {
         n["id"]
@@ -116,6 +123,8 @@ def collect_work(store, config, protected=()):
                                     remove_owned(artifact, identity)
                         except (OSError, ValueError):
                             continue
+            continue
+        if meta.get("night") in learned:
             continue
         # Fusions can live in the LM Studio library rather than the data root.
         artifacts = []
