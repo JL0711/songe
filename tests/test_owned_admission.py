@@ -110,8 +110,9 @@ async def test_a_model_put_away_for_nothing_is_put_away_less_often(admission, st
     for _ in range(6):
         waited.append(await waits(requested=False))
         clock.now = a.scheduler.unload_retry_at + 1
-    assert waited == [5, 10, 20, 40, 60, 60]
-    assert await waits(requested=True) == 5  # a pressed Dream asks again soon
+    # Minutes from a clock that reads the machine's uptime: not exact in floats.
+    assert waited == pytest.approx([5, 10, 20, 40, 60, 60])
+    assert await waits(requested=True) == pytest.approx(5)  # a pressed Dream asks again soon
     # A run that starts ends the row.
     clock.now = a.scheduler.unload_retry_at + 1
     a.state.parked, a.state.released = False, True
