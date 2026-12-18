@@ -1786,6 +1786,27 @@ def test_the_card_is_read_once_for_many_looks_at_the_page(config, monkeypatch):
     assert calibration_state.card_freed(config, held) and len(reads) == 2
 
 
+def test_the_card_is_read_once_for_each_model_whatever_their_number(config, monkeypatch):
+    """Models ask in turn at each look at the page and each tick, and the
+    reading of one answered nothing for the next: on an AMD card that was a
+    program started per model, per look, for as long as the sizes were held."""
+    from songe import memory, platform
+
+    reads, now = [], [1000.0]
+    monkeypatch.setattr(platform, "current", lambda: SimpleNamespace())
+    monkeypatch.setattr(memory, "TrainingPlatform", lambda *a: None)
+    monkeypatch.setattr(memory, "snapshot", lambda *a: reads.append(1) or Snapshot(32 * GB, 20 * GB))
+    monkeypatch.setattr(calibration_state.time, "monotonic", lambda: now[0])
+    calibration_state._CARD_READ.clear()
+    held = [{"sequence": 900, "kind": "sequence", "card_free_bytes": 11 * GB, "needed_bytes": 0, "alone": True, "at": 0}]
+    models = [replace(config, model=f"{config.model}-{n}") for n in range(3)]
+    for _ in range(20):
+        assert all(calibration_state.card_freed(model, held) for model in models)
+    assert len(reads) == 3
+    now[0] += calibration_state.CARD_READ_SECONDS
+    assert all(calibration_state.card_freed(model, held) for model in models) and len(reads) == 6
+
+
 def test_a_size_that_fills_a_machine_whose_card_is_its_memory_is_held(config, store, measured):
     """GB10 / DGX Spark: what a size puts on the card is gone from the system's
     free memory and not in the process's own count, so the size was taken for

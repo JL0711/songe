@@ -299,7 +299,8 @@ def card_freed(config, held):
     key = (policy_key(config), json.dumps(held, sort_keys=True))
     at, answer = _CARD_READ.get(key, (None, False))
     if at is None or time.monotonic() - at >= CARD_READ_SECONDS:
-        _CARD_READ.clear()
+        if len(_CARD_READ) > 64:  # one entry per model and its held sizes
+            _CARD_READ.clear()
         at, answer = time.monotonic(), _card_freed(config, held)
         _CARD_READ[key] = at, answer
     return answer
