@@ -142,14 +142,22 @@ def test_once_chosen_a_gguf_trains_on_its_original_weights_without_dequantizing(
 
 
 def unreadable(monkeypatch, architecture="qwen35"):
+    """No reader of transformers lists the architecture: neither the older one
+    nor the newer loader (which the pinned version has, and which lists qwen35:
+    standing in for it keeps these tests whatever else has been imported)."""
+
     def load_gguf_checkpoint(path, return_tensors=False):
         raise ValueError(f"GGUF model with architecture {architecture} is not supported yet.")
 
     reader = SimpleNamespace(load_gguf_checkpoint=load_gguf_checkpoint)
+    newer = SimpleNamespace(is_gguf_arch_supported=lambda name: False)
     monkeypatch.setitem(
         sys.modules, "transformers", SimpleNamespace(modeling_gguf_pytorch_utils=reader)
     )
     monkeypatch.setitem(sys.modules, "transformers.modeling_gguf_pytorch_utils", reader)
+    for name in ("transformers.integrations", "transformers.integrations.gguf"):
+        monkeypatch.setitem(sys.modules, name, SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "transformers.integrations.gguf.utils", newer)
 
 
 def no_network(monkeypatch):

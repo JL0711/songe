@@ -299,6 +299,16 @@ def _transformers_reads(source):
     except ImportError:
         return True  # Cannot tell here; the converter itself says.
     try:
+        from transformers.integrations.gguf.utils import is_gguf_arch_supported
+
+        # An architecture transformers 5 loads its new way (qwen35...) is not
+        # in the older reader below, and the converter loads it whole (as
+        # dense_by_tensor leaves it to).
+        if is_gguf_arch_supported(read_gguf(Path(source)).architecture):
+            return True
+    except Exception:
+        pass  # This transformers has only the older reader, or a damaged file.
+    try:
         load_gguf_checkpoint(str(source), return_tensors=False)
     except Exception as exc:
         # Only its "architecture ... is not supported" answers the question;

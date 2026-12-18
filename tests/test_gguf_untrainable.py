@@ -11,8 +11,8 @@ pytest.importorskip("gguf")
 
 
 def test_an_architecture_nothing_can_train_says_so_plainly(tmp_path, monkeypatch):
-    # transformers 5.24 reads neither qwen35 (Qwen3.8) nor inkling2_loop
-    # (Inkling 2) from GGUF; the Dream used to end in "did not finish".
+    # transformers 5.24 reads no inkling2_loop (Inkling 2) from GGUF, with
+    # either of its readers; the Dream used to end in "did not finish".
     platform = fake_platform(tmp_path / "data")
     source = write_gguf(tmp_path / "Inkling-2-Mini-UD-Q4_K_M.gguf", architecture="inkling2_loop")
     ref = ModelRef("llamacpp", "i", "gguf", source, "inkling2_loop")
@@ -32,6 +32,42 @@ def test_an_architecture_nothing_can_train_says_so_plainly(tmp_path, monkeypatch
 
     problem = wording.model_problem({"support": "unsupported", "reason": str(stopped.value)})
     assert problem == "Songe cannot train inkling2_loop from a GGUF file · it keeps teaching it with notes."
+
+
+def test_an_architecture_transformers_loads_the_new_way_is_not_called_untrainable(tmp_path, monkeypatch):
+    """transformers 5 reads qwen35 from GGUF with its newer loader, which the
+    older one the gate asked does not list: the model was marked unsupported
+    at once, never tried again, and a download of its original weights (tens
+    of GB) offered instead."""
+    platform = fake_platform(tmp_path / "data")
+    source = write_gguf(tmp_path / "Qwen3.8-Q4_K_M.gguf", architecture="qwen35")
+    ref = ModelRef("llamacpp", "q", "gguf", source, "qwen35")
+
+    def load_gguf_checkpoint(path, return_tensors=False):
+        raise ValueError("GGUF model with architecture qwen35 is not supported yet.")
+
+    reader = SimpleNamespace(load_gguf_checkpoint=load_gguf_checkpoint)
+    new = SimpleNamespace(is_gguf_arch_supported=lambda architecture: architecture == "qwen35")
+    monkeypatch.setitem(sys.modules, "transformers", SimpleNamespace(modeling_gguf_pytorch_utils=reader))
+    monkeypatch.setitem(sys.modules, "transformers.modeling_gguf_pytorch_utils", reader)
+    for name in ("transformers.integrations", "transformers.integrations.gguf"):
+        monkeypatch.setitem(sys.modules, name, SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "transformers.integrations.gguf.utils", new)
+    monkeypatch.setattr("shutil.disk_usage", lambda path: SimpleNamespace(free=2**40))
+    calls = []
+
+    def runner(argv, **kwargs):
+        calls.append(argv)
+        raise RuntimeError("conversion failed · songe doctor")
+
+    with pytest.raises(RuntimeError, match="conversion failed"):
+        trainable_base(ref, "torch", platform, runner=runner)
+    assert len(calls) == 1  # converted, not refused
+    other = write_gguf(tmp_path / "Inkling-Q4_K_M.gguf", architecture="inkling2_loop")
+    with pytest.raises(ValueError) as stopped:
+        trainable_base(ModelRef("llamacpp", "i", "gguf", other, "inkling2_loop"), "torch", platform, runner=runner)
+    assert str(stopped.value) == wording.gguf_untrainable("inkling2_loop")
+    assert len(calls) == 1
 
 
 def write_split_gguf(path, *, count):
