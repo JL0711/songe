@@ -69,8 +69,18 @@ def pool_key(steps):
     return revisions_key({s["id"]: revision_id(s) for s in steps})
 
 
+def teacher_words():
+    """The words a practice note comes with in its teacher's prompt. They
+    set the teacher's length, which measuring stores per sample, so a change
+    of them makes what is stored too short (the longest sample is then
+    deferred on every slice, and nothing asks for a longer measurement)."""
+    from .prompts import THE_REST, practice_aside
+
+    return [THE_REST, *(practice_aside("", tools)["content"] for tools in (False, True))]
+
+
 def revisions_key(revisions):
-    return digest(sorted(revisions.items()))
+    return digest([teacher_words(), sorted(revisions.items())])
 
 
 def sample_revisions(store, config=None):

@@ -2216,3 +2216,15 @@ def test_a_stop_before_the_load_says_nothing_about_the_load(
     assert loading.attempt(learner) == "stopped" and not loading.loads
     loading.stop = None
     assert loading.attempt(learner) and len(loading.loads) == 1
+
+
+def test_the_pool_key_follows_the_words_around_a_practice_note(monkeypatch):
+    """A measurement stores each sample's teacher length. Words added around
+    the note make the teacher longer than that: the longest sample is deferred
+    on every slice, and nothing asks for a longer measurement."""
+    from songe.sleep import prompts
+
+    before = calibration_state.revisions_key({"a": 1})
+    assert calibration_state.revisions_key({"a": 1}) == before
+    monkeypatch.setattr(prompts, "THE_REST", prompts.THE_REST + " Be brief.")
+    assert calibration_state.revisions_key({"a": 1}) != before
