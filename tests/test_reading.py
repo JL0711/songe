@@ -2175,6 +2175,43 @@ async def test_an_automatic_deep_dream_loads_the_model_to_read_and_a_quick_dream
     assert [g.get("keep_alive") for g in generated] == [None, 0] and running == []
 
 
+async def test_an_idle_pass_that_loaded_a_model_to_read_yields_with_nothing_left_to_wait_for(
+    config, store, monkeypatch, tmp_path
+):
+    """The yield to a ready model (above) after a load: the pass loaded the
+    first model to read and practise it, and its release (its own task, the
+    server gives the memory back after a while) was still running when the
+    pass returned. Tick then waited for it, and the next tick's pass loaded,
+    read and practised the second model first, the hours the yield is there
+    to save."""
+    from songe.practice import store as practice
+
+    async def gives_memory_back(body):
+        if body.get("keep_alive") == 0:
+            await asyncio.sleep(0.2)
+
+    running = []
+    upstream, handler, generated = fake_ollama(tmp_path, running, {"generate": gives_memory_back})
+    scheduler, learner, asked = pressed_setup(config, store, monkeypatch, tmp_path, upstream, ollama=handler)
+    registry.observe(config, store, "other")
+    registry.set_learning(store, "other", "all")
+    other = store.scoped("other")
+    other.add_version({"id": "base-other", "identifier": "other", "artifact": str(tmp_path / "model"),
+                       "adapter": None, "created": 0, "night": 0, "kind": "gguf-full"})
+    other.swap("base-other", None)
+    record_session(store, ask="fix the other failing test")
+    for row in registry.entries(store):
+        measured = registry.model_config(config, store, row["id"])
+        measured.calibration_available = True
+        registry.save_config(measured, store)
+        registry.support(store, row["id"], "trainable")
+    assert await scheduler.read_sessions(practice=True, load=True) > 0
+    assert practice.counts(learner)["written"] > 0
+    assert practice.counts(other)["written"] == 0
+    assert not scheduler.reading_busy()  # tick goes on to train it at once
+    assert [g.get("keep_alive") for g in generated] == [None, 0] and running == []
+
+
 def test_a_pi_compaction_is_not_a_conversation_and_its_continuation_joins(store):
     """Live demo: pi's summarise calls were read as separate sessions and the
     user's conversation was split from its continuation."""

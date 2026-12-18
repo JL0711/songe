@@ -150,6 +150,7 @@ def idle_threshold(gaps, slice_seconds, config):
 
 
 PARK_WAIT_MAX = 120.0
+RELEASE_WAIT_MAX = 30.0  # a pass that yields waits this long for the load it released
 RETURN_GAP_SECONDS = 120.0  # how long a restore waits for a gap to switch
 IDLE_TICKS = 5  # an idle service checks this many times less often
 EMPTY_RUN_WAIT_MAX = 1800.0  # a run that did nothing waits at most this long
@@ -3873,6 +3874,13 @@ class ModelScheduler(Scheduler):
                     finally:
                         self.active_model = None
                     if ready is not None:
+                        # Tick starts that model's training next, but waits
+                        # for any model this pass loaded to read and released
+                        # (reading_busy): left to a later tick, the next pass
+                        # reads the next model first.
+                        releasing = [t for t in self.release_tasks.values() if not t.done()]
+                        if releasing:
+                            await asyncio.wait(releasing, timeout=RELEASE_WAIT_MAX)
                         return done
             return done
         except Exception as exc:  # Reading waits for the next gap; serving goes on.
