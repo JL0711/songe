@@ -1372,6 +1372,61 @@ def test_a_wish_said_once_in_two_conversations_meets_when_only_one_names_code(co
     assert {lesson["text"] for lesson in quick.active(store)} == {f"{b} {a}" for a, b in one[:2]}
 
 
+def test_a_removed_place_does_not_return_under_a_wording_the_prompt_had_no_room_for(config, store):
+    """A place shows its newest wording, and the others while there is room.
+    Removed, it left only what it showed: its other wordings came back as a
+    place of their own."""
+    def wording(place, j):
+        return f"Keep {' '.join(f'p{place}w{j}t{k}' for k in range(12))} here."
+
+    same, revision = {}, 0
+    for place in range(10):
+        for j in range(3):
+            revision += 1
+            noted(store, f"p{place}-{j}", f"s{place}-{j}", wording(place, j), revision=revision)
+            if j:
+                same[f"p{place}-{j}"] = f"p{place}-0"
+    store.set(reading.SAME, same)
+    quick.quick_dream(store, config, now=1.0)
+    partial = [lesson for lesson in quick.active(store) if len(lesson["text"]) < len(wording(0, 0)) * 2]
+    assert partial  # no room for every wording of every place
+    quick.remove(store, partial[0]["id"])
+    quick.quick_dream(store, config, now=2.0)
+    assert not any(set(lesson["signals"]) & set(partial[0]["signals"]) for lesson in quick.active(store))
+
+
+def test_a_removed_place_stays_removed_whatever_its_notes_say_or_show(config, store):
+    """Removed, a place leaves what its text shows. A note tidy cuts when it
+    is put in the prompt ("..., including the ones in the dev group"), and
+    one the user says again in other words after the removal, are the place's
+    too (undone Quick Dreams and removals alike)."""
+    short = "Always use uv to install Python packages, never pip."
+    long = ("Install every Python dependency with uv rather than pip, including the ones in the dev group,"
+            " using the lock file that is already in the repository")
+    noted(store, "u1", "a", short, revision=1)
+    noted(store, "u2", "b", long, revision=2)
+    store.set(reading.SAME, {"u2": "u1"})
+    quick.quick_dream(store, config, now=1.0)
+    (place,) = quick.active(store)
+    assert place["text"].startswith("Install every Python dependency with uv rather than pip. ")
+    quick.remove(store, place["id"])
+    quick.quick_dream(store, config, now=2.0)
+    assert quick.active(store) == []
+    noted(store, "u3", "c", "uv, not pip.", revision=3)
+    store.set(reading.SAME, {"u2": "u1", "u3": "u1"})
+    quick.quick_dream(store, config, now=3.0)
+    assert quick.active(store) == []
+    # Undone the same way: the notes of what a Quick Dream added do not come back either.
+    noted(store, "k1", "d", "Write dates as ISO 8601 in everything you produce.", revision=4)
+    noted(store, "k2", "e", "I want YYYY-MM-DD dates, not American or European ones, in what you write.", revision=5)
+    store.set(reading.SAME, {"u2": "u1", "u3": "u1", "k2": "k1"})
+    result = quick.quick_dream(store, config, now=4.0)
+    entry = quick.record(store, result, 4.0)
+    assert quick.undo(store, entry["id"]) == 1
+    quick.quick_dream(store, config, now=5.0)
+    assert quick.active(store) == []
+
+
 def test_a_wording_is_shown_once_in_the_prompt(config, store):
     """Live: "Answer in Chinese." was a place of its own and the first
     wording of another; each place showing its newest, it was there twice."""

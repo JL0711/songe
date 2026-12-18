@@ -18,7 +18,7 @@ then the most recent, come first; at most config.prompt_lessons. A lesson the
 user removed never returns.
 
 State per learner (store scoped to the model), key "prompt_lessons":
-{"version": n, "updated_at": t, "lessons": [Lesson], "removed": [text]}
+{"version": n, "updated_at": t, "lessons": [Lesson], "removed": [text], "removed_signals": [signal ids]}
 Lesson: {"id", "text", "signals": [signal ids], "added_at", "count", "rule",
 "joined" (only when the text holds several wordings of one wish)}
 """
@@ -504,7 +504,8 @@ def admitted(store, min_sessions=None, without=(), fits=suitable):
     if min_sessions is None:
         min_sessions = saved_min_sessions(store)
     signals = [s for s in reading.signals(store) if fits(s) and s["id"] not in without]
-    removed = state(store)["removed"]
+    current = state(store)
+    removed, removed_ids = current["removed"], set(current.get("removed_signals") or [])
     # One wish, one place: notes reading found to repeat an earlier note
     # ({signal: the first signal that noted the wish}) are one cluster with
     # it, however differently they are worded.
@@ -514,9 +515,12 @@ def admitted(store, min_sessions=None, without=(), fits=suitable):
     # Newest first: a cluster is named by its most recent wording.
     for s in sorted(signals, key=lambda s: s.get("revision") or 0, reverse=True):
         text, rule = wording(s)
-        if any(similar(text, r) for r in removed):
-            continue
         first = same.get(s["id"], s["id"])
+        # A lesson the user removed is not read again: not by its text (which
+        # shows only the wordings that had room), nor by its notes, nor a
+        # note folded into one of them.
+        if s["id"] in removed_ids or first in removed_ids or any(similar(text, r) for r in removed):
+            continue
         home = next((c for c in clusters if c["first"] == first or first in c["signals"]), None)
         if home:
             pass
@@ -1017,6 +1021,7 @@ def remove(store, lesson_id):
         | {
             "lessons": [lesson for lesson in current["lessons"] if lesson["id"] != lesson_id],
             "removed": current["removed"] + [gone[0]["text"]],
+            "removed_signals": current.get("removed_signals", []) + gone[0]["signals"],
             "version": current["version"] + 1,
             "updated_at": time.time(),
         },
@@ -1072,6 +1077,7 @@ def undo(store, entry_id):
         store.set(KEY, current | {
             "lessons": [lesson for lesson in current["lessons"] if lesson not in gone],
             "removed": current["removed"] + [lesson["text"] for lesson in gone],
+            "removed_signals": current.get("removed_signals", []) + [i for lesson in gone for i in lesson["signals"]],
             "version": current["version"] + 1,
             "updated_at": time.time(),
         })
