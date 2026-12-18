@@ -1018,6 +1018,18 @@ def test_the_judge_is_asked_where_the_teachers_own_call_may_not_follow(store, le
     assert row["walk"]["end"] == "reached" and "changes" in writer.asked and row["why"]["changes"] != "what the lesson names"
 
 
+@pytest.mark.parametrize("lesson,due,taught", [
+    ("First run `npm test`, then commit.", ["npm test"], "git commit -am 'fix: round VAT' && npm test"),
+    ("Use `make deploy` only after `make test` has passed.", ["make test", "make deploy"], "make deploy"),
+])
+def test_the_judge_is_asked_where_the_order_is_the_lesson(store, lesson, due, taught):
+    """The teacher's `npm test` after its commit, and its `make deploy` with
+    no `make test` before it, were kept as "what the lesson names"."""
+    writer = Writing(STEPPED | {"right_steps": [step("shell", command=command) for command in due]}, plain=None, teacher=(taught,))
+    row = learned(store, writer, lesson)
+    assert row["walk"]["end"] == "reached" and "changes" in writer.asked and row["why"]["changes"] != "what the lesson names"
+
+
 def test_the_judge_is_asked_about_a_command_that_only_the_users_words_name(store):
     """"You ran `npm test` for the whole repo": the teacher's, run once more,
     was "what the lesson names"."""

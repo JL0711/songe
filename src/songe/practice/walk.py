@@ -111,6 +111,8 @@ def lead(command):
     return " ".join(words[:2]) if words[0] in FAMILIES and len(words) > 1 else words[0]
 
 
+# The first command of a line of several (a separator in quotes is none).
+FIRST_OF_LINE = re.compile(r"""^((?:[^&|;'"]|'[^']*'|"[^"]*")+)(?:&&|\|\||[;|&])""")
 # What stages or looks before a commit, in one line with it.
 STAGING = re.compile(r"^\s*(?:cd \S+?\s*(?:&&|;|\n)\s*)?(?:git (?:add|status|diff)\b[^&;|\n]*(?:&&|;|\n)\s*)+(?=git commit\b)")
 
@@ -572,6 +574,15 @@ def goes_its_way(step, due, lesson):
     return any(not (runs and w.endswith("/")) for w in way(step, lesson) & way(due, lesson)) and not _other_use(step, due, lesson)
 
 
+def after_named(steps, rule):
+    """Whether the last of a scene's steps comes after another that its rule
+    names ("Use `make deploy` only after `make test` has passed"): an order,
+    which no word of the call due shows (checks.changes). Not after a look
+    or a step of git alone: the `git diff` and `git add` before a commit are
+    all that "Commit with `git commit -s`" names of them."""
+    return any(way(step, rule) and not (_looks(step) or _only_git(step)) for step in steps[:-1])
+
+
 def all_of_it(answer, intended, rule):
     """Whether an answer's call shows by its words alone that it does what its
     rule asks for, so that no judge has to compare (checks.changes): it has
@@ -580,7 +591,9 @@ def all_of_it(answer, intended, rule):
     rule only forbids (--no-verify). Never for how a commit message is put or
     what a file holds (only for where one goes), nor for a git command the
     rule gives plain words of: every commit has those of "Git commits name
-    their ticket"."""
+    their ticket". Nor for a line of commands that does the step due after
+    another (`git commit -am x && npm test`, for "First run `npm test`"):
+    its first command must be the step."""
     from .checks import COMMIT_MESSAGE
 
     call = (answer.get("tool_calls") or [{}])[0]
@@ -589,6 +602,9 @@ def all_of_it(answer, intended, rule):
     has, theirs = _named(target), _named(_target(_bare(intended)))
     needed = {w for w in asked if "/" not in w and w in theirs}  # way() compares the paths
     if not needed <= has or (_named(rule) - asked) & set(target.split()) or COMMIT_MESSAGE.search(rule.replace("`", " ")):
+        return False
+    head = FIRST_OF_LINE.match(re.sub(r"^\s*cd \S+\s*&&\s*", "", STAGING.sub("", _command(step))))
+    if head and not is_the_step({"tool_calls": [{"name": step["tool"], "arguments": {"command": head[1]}}]}, intended, rule):
         return False
     # Flags as they are written: `git branch -D` is not -d. Where the rule
     # forbids one, any that the step due does not have can be it (-f for

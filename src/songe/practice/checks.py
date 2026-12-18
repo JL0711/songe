@@ -402,7 +402,7 @@ async def changes(row, signal, reader, *, agent=False, frame=None):
         # than the user's: it would teach answering them in that one.
         return False, why | {"changes": "another language"}, taught
     if agent:
-        from .walk import all_of_it, is_the_step, way_of, where_due
+        from .walk import after_named, all_of_it, is_the_step, way_of, where_due
 
         # Only what each does at the step the lesson is about is compared: an
         # answer that is still looking around says nothing about how it does
@@ -428,7 +428,12 @@ async def changes(row, signal, reader, *, agent=False, frame=None):
         # the user's words can quote the command that was wrong.
         rule = signal.get("lesson") or ""
         mine, due = way_of(taught, rule), way_of(intended, rule)
-        if due and due <= mine and not mine & way_of(plain, rule) and all_of_it(taught, intended, rule):
+        # Not where the words of the call cannot show that it comes in the
+        # order the lesson is about: it does the step due after another that
+        # the lesson names (`make deploy` for "only after `make test`"), or
+        # after another command of its own line (`git commit && npm test`).
+        steps = row["scene"].get("right_steps") or []
+        if due and due <= mine and not mine & way_of(plain, rule) and not after_named(steps, rule) and all_of_it(taught, intended, rule):
             return True, why | {"changes": "what the lesson names"}, taught
     # The user's own words when there are any: the lesson is a model's
     # reading of them, and a 4B reader's can miss the point ("Just the code."
