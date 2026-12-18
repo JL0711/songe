@@ -858,12 +858,11 @@ def naming_sentence(message):
 
     if own := own_words(message):
         return own
-    naming = [
-        s.strip()
-        for s in SENTENCES.split(" ".join(str(message).split()))
-        if given(s) and len(s) <= 90 and not DEICTIC.search(s) and not POINTS_BACK.search(s)
-    ]
+    sentences = [s.strip() for s in SENTENCES.split(" ".join(str(message).split()))]
+    naming = [s for s in sentences if given(s) and len(s) <= 90 and not DEICTIC.search(s) and not POINTS_BACK.search(s)]
     lasting = [s for s in naming if lasts(s)]
+    if not lasting and any(given(s) and lasts(s) for s in sentences):
+        return ""  # the wish itself is too long to be a note: not the sentence beside it
     one = lasting if len(lasting) == 1 else naming
     return own_words(one[0]) or one[0] if len(one) == 1 else ""
 

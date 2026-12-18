@@ -921,6 +921,10 @@ def test_what_only_points_back_at_the_feedback():
     # One that a note would cut ("From now on never install packages.") is not taken whole.
     long = "From now on never install packages without asking me, package.json has three new ones nobody needs. Remove them."
     assert P.naming_sentence(long) == ""
+    # Nor is the sentence beside a wish that is too long to be a note: that one is the task's.
+    wish = "From now on always use `pnpm` for every install and every script run in all of my projects, never npm or yarn."
+    assert len(wish) > 90 and P.naming_sentence(wish + " Also fix `src/app.py`.") == ""
+    assert P.naming_sentence("Also fix `src/app.py`. " + wish) == ""
     # Of a command its first words, and what stands before a placeholder.
     assert P.given("run `make test MODULE=<name>`, then `ruff check src --fix`") == ["make test", "ruff check"]
     assert P.given("以后终端命令一律用 ```console 代码块，前面带 `$ ` 提示符") == []
